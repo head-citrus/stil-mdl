@@ -80,3 +80,13 @@ fn ambiguous_solid_header_and_invalid_files() {
     b[96..100].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(stl::parse(&b).is_err());
 }
+
+#[test]
+fn studio_v48() {
+    let mut input = stl::parse(A).unwrap();
+    let col = physics::build(&mut input).unwrap();
+    let out = stl_mdl::source::compile("gear_16", &input.mesh, &col, "metal", 42.).unwrap();
+    assert_eq!(out.scene.hulls.len(), col.hulls.len());
+    assert_eq!(out.scene.triangles.len(), input.mesh.faces.len());
+    assert!(out.mdl.windows(9).any(|s| s == b"prop_data"));
+}
