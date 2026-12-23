@@ -165,7 +165,7 @@ fn merge(points: &[P], tris: &[usize]) -> Vec<Loop> {
         .collect()
 }
 
-fn parents(loops: &[Loop]) -> Vec<Option<usize>> {
+pub(crate) fn parents(loops: &[Loop]) -> Vec<Option<usize>> {
     // Caller orders loops by decreasing area. The last containing loop
     // encountered is the immediate parent, independent of input winding.
     (0..loops.len())

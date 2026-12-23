@@ -172,8 +172,25 @@ pub fn check(
         .collect();
     let triangles = read_vtx(vtx, positions.len())?;
     ensure!(
-        triangles.len() == num_tris && normals.iter().all(|n| n.is_finite() && n.length() > 0.9),
-        "При сборке повреждены грани или нормали."
+        triangles.len() == num_tris,
+        "В VTX {} треугольников, ожидалось {num_tris}.",
+        triangles.len()
+    );
+    ensure!(
+        triangles.iter().all(|&t| {
+            let [a, b, c] = t.map(|v| positions[v as usize]);
+            (b - a).cross(c - a).length_squared() > 0.
+        }),
+        "В VTX обнаружены грани нулевой площади."
+    );
+    let bad = normals
+        .iter()
+        .filter(|n| !n.is_finite() || n.length() <= 0.9)
+        .count();
+    ensure!(
+        bad == 0,
+        "После сборки VVD некорректных нормалей {bad} из {}.",
+        normals.len()
     );
     let min = vec3(mdl, 104)? - Vec3::splat(0.001);
     let max = vec3(mdl, 116)? + Vec3::splat(0.001);

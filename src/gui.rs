@@ -595,7 +595,10 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "STL → MDL   /   Garry’s Mod",
+        concat!(
+            "STL → MDL   /   Garry’s Mod   ·   ",
+            env!("CARGO_PKG_VERSION")
+        ),
         options,
         Box::new(move |cc| {
             style(&cc.egui_ctx);

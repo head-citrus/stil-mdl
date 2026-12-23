@@ -23,6 +23,7 @@ pub enum Method {
     Layers,
     Swept,
     Vhacd,
+    Surface,
 }
 impl Method {
     pub fn label(self) -> &'static str {
@@ -33,6 +34,7 @@ impl Method {
             Self::Profile => "Контур детали",
             Self::Layers => "Ступенчатый профиль",
             Self::Swept => "По траектории зубьев",
+            Self::Surface => "По участкам поверхности",
             Self::Vhacd => "Объёмное разбиение",
         }
     }
@@ -128,7 +130,108 @@ pub fn verify_hull(h: &Hull) -> Result<()> {
     Ok(())
 }
 
-fn reduced_hull(points: &[Vec3], max: usize) -> Result<Hull> {
+/// Check the actual precision of the IVP point pool before accepting a
+/// partition. A valid hull can acquire an inward sliver when scaled to HU
+/// or quantized to metres. Rebuild only that piece, using its own supports.
+fn prepare(hulls: &mut [Hull], probes: &[Probe], scale: f64) -> Result<()> {
+    fn rounded(h: &Hull) -> Hull {
+        let mut out = h.clone();
+        let k = mdlc::phy::SOURCE_TO_IVP;
+        for v in &mut out.vertices {
+            *v = v.map(|c| c * k / k);
+        }
+        out
+    }
+
+    let mut decoded = Vec::with_capacity(hulls.len());
+    for h in hulls {
+        for p in &mut h.vertices {
+            *p = p.map(|x| (x as f64 * scale) as f32);
+        }
+        let mut actual = rounded(h);
+        if verify_hull(h).is_err() || verify_hull(&actual).is_err() {
+            let original_volume = volume(h);
+            let pts: Vec<_> = actual
+                .vertices
+                .iter()
+                .copied()
+                .map(Vec3::from_array)
+                .collect();
+            let rebuilt = [pts.len(), 128, 80, 48, 32, 16]
+                .into_iter()
+                .filter(|&n| n <= pts.len())
+                .find_map(|n| {
+                    let part = reduced_hull(&pts, n).ok()?;
+                    let check = rounded(&part);
+                    verify_hull(&check).ok()?;
+                    ((volume(&check) / original_volume - 1.).abs() < 0.02).then_some((part, check))
+                });
+            (*h, actual) = rebuilt.context("Не удалось восстановить узкую грань части PHY.")?;
+        }
+        decoded.push(actual);
+    }
+    let query = Query::new(&decoded);
+    ensure!(
+        probes
+            .iter()
+            .all(|q| query.hit(q.point * scale, 0.00005) == q.solid),
+        "После округления координат PHY потерян зазор или стенка."
+    );
+    Ok(())
+}
+
+/// Keep the precision-critical tests of the original profile when switching
+/// partitions. Try each new resolution on the STL, never on a previous hull.
+pub(crate) fn select(
+    primary: Result<Collision>,
+    mesh: &Mesh,
+    closed: bool,
+    gaps: &crate::clearance::Clearances,
+    scale: f64,
+) -> Result<Collision> {
+    let mut gear = None;
+    let mut tests = Vec::new();
+    let first = primary.and_then(|mut col| {
+        gear = col.gear.clone();
+        tests = col.probes.clone();
+        col.probes.extend(gaps.samples(col.tolerance));
+        match col.method {
+            Method::Profile | Method::Layers | Method::Planes => {
+                col.probes
+                    .extend(gaps.walls((col.tolerance * 2.).max(0.012)));
+            }
+            Method::Tangents => col.probes.extend(gaps.walls(0.85)),
+            _ => {}
+        }
+        prepare(&mut col.hulls, &col.probes, scale)?;
+        Ok(col)
+    });
+    let Err(first) = first else { return first };
+    tests.extend(gaps.samples(0.));
+    let mut last = first;
+    for depth in [7, 8, 6, 9] {
+        let fit = crate::surface::fit(mesh, closed, &tests, depth).and_then(|mut hulls| {
+            prepare(&mut hulls, &tests, scale)?;
+            Ok(hulls)
+        });
+        match fit {
+            Ok(hulls) => {
+                return Ok(Collision {
+                    hulls,
+                    method: Method::Surface,
+                    gear,
+                    probes: tests,
+                    layers: 0,
+                    tolerance: 0.,
+                });
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last.context("Не удалось сохранить геометрию после повторного разбиения STL"))
+}
+
+pub(crate) fn reduced_hull(points: &[Vec3], max: usize) -> Result<Hull> {
     ensure!(points.len() >= 4, "У части модели нет объёма.");
     let mut support = Vec::new();
     if points.len() > max {
@@ -267,7 +370,17 @@ fn decompose(mesh: &Mesh, limit: usize, closed: bool) -> Result<(Vec<Hull>, bool
         if hulls.len() == 1 && (delta > 0.005 || !closed) {
             continue;
         }
-        if delta > 0.12 || clearances.misses(&hulls, 0.) != 0 {
+        // Open scans can produce only a thin skin of voxels. A large
+        // discrepancy is a signal to fit the surface instead. For closed
+        // parts with blocked channels, refine locally around the channels.
+        if !closed && (total / v - 1.).abs() > 0.12 {
+            break;
+        }
+        let blocked = clearances.misses(&hulls, 0.) != 0;
+        if blocked && resolution >= 88 {
+            break;
+        }
+        if delta > 0.12 || blocked {
             continue;
         }
         let cost = delta + 0.00005 * hulls.len() as f64;
@@ -275,7 +388,7 @@ fn decompose(mesh: &Mesh, limit: usize, closed: bool) -> Result<(Vec<Hull>, bool
             score = cost;
             best = Some(hulls);
         }
-        if delta < 0.005 && best.is_some() {
+        if delta < 0.005 || (resolution >= 88 && delta < 0.015) {
             break;
         }
     }

@@ -134,7 +134,7 @@ impl Mesh {
 
     /// Keep a face's winding consistent with its neighbours, ignoring the
     /// notoriously unreliable normal fields in both encodings of STL.
-    fn orient(&mut self, top: &mut Topology) -> Result<()> {
+    pub(crate) fn orient(&mut self, top: &mut Topology) -> Result<()> {
         const NONE: u32 = u32::MAX;
         let mut edges = Vec::with_capacity(self.faces.len() * 3);
         for (i, f) in self.faces.iter().enumerate() {

@@ -7,9 +7,11 @@ pub mod physics;
 mod polygon;
 mod profile;
 pub mod readback;
+mod repair;
 mod solid;
 pub mod source;
 pub mod stl;
+mod surface;
 
 use anyhow::{Result, ensure};
 use mesh::Input;
@@ -152,24 +154,34 @@ fn build(
     progress: impl Fn(Stage),
 ) -> Result<Bundle> {
     progress(Stage::Analyze);
-    let mut col = physics::build(&mut input)?;
+    let primary =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| physics::build(&mut input)))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка разбиения исходной сетки.")));
     let closed = input.topology.boundary == 0 && input.topology.non_manifold == 0;
-    let gaps = if closed && col.method != Method::Solid {
+    if closed && primary.as_ref().is_ok_and(|col| col.gear.is_some()) {
+        repair::gear_caps(&mut input)?;
+    }
+    let gaps = if closed
+        && !primary
+            .as_ref()
+            .is_ok_and(|col| col.method == Method::Solid)
+    {
         clearance::Clearances::from_mesh(&input.mesh)?
     } else {
         clearance::Clearances::default()
     };
+    progress(Stage::Build);
+    let gear = primary.as_ref().ok().and_then(|col| col.gear.as_ref());
     let gap = gaps.typical_narrow_width();
     let size = input.mesh.size();
     let longest = size.max_element();
     let factor = match settings.size {
         Size::Auto => {
-            if let Some(g) = &col.gear {
+            if let Some(g) = gear {
                 // Standard spur gears have da = m * (z + 2). A shared game
                 // module keeps the pitch of mating gears equal across files.
                 (3. * (g.teeth + 2) as f64).min(192.) / (2. * g.outer)
             } else {
-                // Aim for a hand-sized prop, but avoid sub-unit thickness.
                 (48. / longest)
                     .max(1.6 / size.min_element())
                     .max(gap.map_or(0., |w| 1.6 / w))
@@ -184,6 +196,7 @@ fn build(
         (0.99..=1024.01).contains(&span),
         "Размер вне диапазона 1–1024 HU. Выберите автоматический масштаб."
     );
+    let mut col = physics::select(primary, &input.mesh, closed, &gaps, factor)?;
     let mut warnings = Vec::new();
     if size.min_element() * factor < 0.7 {
         warnings.push("Тонкая деталь. Для устойчивых контактов увеличьте размер.".into());
@@ -199,7 +212,10 @@ fn build(
             input.topology.boundary, input.topology.non_manifold
         ));
     }
-    if matches!(col.method, Method::Vhacd | Method::Swept | Method::Tangents) {
+    if matches!(
+        col.method,
+        Method::Vhacd | Method::Swept | Method::Tangents | Method::Surface
+    ) {
         warnings.push(
             "Приближённая коллизия. Проверьте мелкие вырезы и зазоры в режиме «Коллизия».".into(),
         );
@@ -208,38 +224,13 @@ fn build(
         warnings
             .push("Много выпуклых частей. Большое число копий увеличит нагрузку на физику.".into());
     }
-    progress(Stage::Build);
     if gap.is_some_and(|w| w * factor < 0.7) {
         warnings.push(
             "Очень узкие полости. Для контактов с движущимися предметами увеличьте масштаб.".into(),
         );
     }
-    let samples = gaps.samples(col.tolerance);
-    let misses = gaps.misses(&col.hulls, col.tolerance);
-    ensure!(
-        misses == 0,
-        "Коллизия перекрывает зазоры ({} из {} проверок). Файлы не записаны.",
-        misses,
-        samples.len()
-    );
-    col.probes.extend(samples);
-    if matches!(
-        col.method,
-        Method::Profile | Method::Layers | Method::Planes
-    ) {
-        col.probes
-            .extend(gaps.walls((col.tolerance * 2.).max(0.012)));
-    } else if col.method == Method::Tangents {
-        col.probes.extend(gaps.walls(0.85));
-    }
     for p in &mut input.mesh.points {
         *p *= factor;
-    }
-    for h in &mut col.hulls {
-        for p in &mut h.vertices {
-            *p = p.map(|x| (x as f64 * factor) as f32);
-        }
-        physics::verify_hull(h)?;
     }
     for q in &mut col.probes {
         q.point *= factor;

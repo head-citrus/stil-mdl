@@ -86,12 +86,9 @@ fn write_smd(path: &std::path::Path, mesh: &Mesh, material: &str) -> Result<()> 
         for (j, p) in mesh.tri(face).into_iter().enumerate() {
             let u = p[(axis + 1) % 3] / uv_scale + 0.5;
             let v = p[(axis + 2) % 3] / uv_scale + 0.5;
-            let [x, y, z] = to_smd(p).to_array();
+            let [x, y, z] = to_smd(p).as_vec3().to_array();
             let [a, b, c] = to_smd(normals[i][j]).to_array();
-            writeln!(
-                f,
-                "0 {x:.7} {y:.7} {z:.7} {a:.7} {b:.7} {c:.7} {u:.7} {v:.7}"
-            )?;
+            writeln!(f, "0 {x} {y} {z} {a:.7} {b:.7} {c:.7} {u:.7} {v:.7}")?;
         }
     }
     writeln!(f, "end")?;
@@ -166,27 +163,44 @@ mass = {mass:?}
         dir.path().join("idle.smd"),
         "version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0 0 0 0 0 0\nend\n",
     )?;
-    let mut target = 50000;
-    let (out, triangle_count) = loop {
-        let visual = reduce_mesh(mesh, target, 0.015);
-        ensure!(
-            visual.faces.len() <= 85000,
-            "Слишком сложная сетка для Source. Уменьшите детализацию STL."
-        );
-        write_smd(&dir.path().join("body.smd"), &visual, id)?;
-        mdlc::source_cache::clear();
-        let data = pipeline::build(&desc, dir.path(), PipelineOptions { optimize_vtx: true });
-        mdlc::source_cache::clear();
-        let data = data.context("Ошибка сборки MDL v48")?;
-        if data.compiled.total_vertices() <= 59000 {
-            break (data, visual.faces.len());
+    // Retry from the original mesh, never from an already reduced LOD.
+    // Different collapse orders can avoid slivers, invalid normals and the
+    // vertex limit after UV/normal splits. Always validate the emitted data.
+    let mut target = mesh.faces.len().min(50000);
+    loop {
+        let mut visual = reduce_mesh(mesh, target, 0.015);
+        let mut attempt = || -> Result<Source> {
+            ensure!(
+                visual.faces.len() <= 85000,
+                "Слишком сложная сетка для Source."
+            );
+            crate::repair::render_faces(&mut visual)?;
+            write_smd(&dir.path().join("body.smd"), &visual, id)?;
+            mdlc::source_cache::clear();
+            let data = pipeline::build(&desc, dir.path(), PipelineOptions { optimize_vtx: true });
+            mdlc::source_cache::clear();
+            let data = data.context("Ошибка сборки MDL v48")?;
+            ensure!(
+                data.compiled.total_vertices() <= 59000,
+                "Больше 59 000 вершин с учётом швов."
+            );
+            finish(id, col, surface, mass, data, visual.faces.len())
+        };
+        match attempt() {
+            Err(_) if target > 15500 => target = (target * 4 / 5).max(15500),
+            result => return result,
         }
-        ensure!(
-            target > 15500,
-            "Больше 59 000 вершин с учётом швов. Упростите сетку в CAD."
-        );
-        target = (target * 2 / 3).max(15500);
-    };
+    }
+}
+
+fn finish(
+    id: &str,
+    col: &Collision,
+    surface: &str,
+    mass: f32,
+    out: pipeline::PipelineOutput,
+    triangle_count: usize,
+) -> Result<Source> {
     // Hand the explicit partition straight to the IVP serializer. The
     // SMD connected-component path can weld adjacent teeth and silently
     // replace a complex prop with a single convex hull.
