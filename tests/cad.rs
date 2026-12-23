@@ -126,3 +126,88 @@ fn shoulders_hubs_and_solid_ball() {
     assert!(solid(&sphere, V::ZERO));
     assert!(!solid(&sphere, V::splat(30.)));
 }
+
+#[test]
+fn square_and_round_socket_walls() {
+    // At 45 degrees the square protrudes outside the cylinder. On the axes
+    // the cylinder protrudes outside the square. Check both kinds of wall.
+    for name in ["socket", "sealed_socket"] {
+        let b = compile(name);
+        assert!(b.report.volume_difference_percent.unwrap() < 0.001);
+        for i in 0..360 {
+            let (s, c) = (i as f64).to_radians().sin_cos();
+            let ray = V::new(c, s, 0.);
+            let r = (12. / s.abs().max(c.abs())).max(15.);
+            for z in [0.2, 8., 15.9] {
+                assert!(!solid(&b, ray * (r - 0.01) + V::Z * z));
+                assert!(solid(&b, ray * (r + 0.01) + V::Z * z));
+            }
+        }
+        if name == "socket" {
+            assert!(!solid(&b, V::new(7.99, 0., -23.)));
+            assert!(solid(&b, V::new(8.01, 0., -23.)));
+            assert!(solid(&b, V::new(11., 0., -0.01)));
+        } else {
+            assert!(solid(&b, V::Z * 16.01));
+            assert!(!solid(&b, -V::Z * 15.99));
+        }
+    }
+}
+
+#[test]
+fn high_resolution_sealed_void() {
+    let b = compile("dense_void");
+    for i in 0..500 {
+        let z = 2. * (i as f64 + 0.5) / 500. - 1.;
+        let (s, c) = (i as f64 * 2.39996323).sin_cos();
+        let r = (1. - z * z).sqrt();
+        let ray = V::new(r * c, r * s, z);
+        assert!(!solid(&b, ray * 16.9));
+        assert!(solid(&b, ray * 17.5));
+    }
+}
+
+#[test]
+fn helical_and_arc_teeth_follow_stl_through_height() {
+    for (name, n) in [("helix", 20), ("arc", 16)] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("examples/{name}.stl"));
+        let b = convert(&path, Settings::default(), |_| {}).unwrap();
+        assert_eq!(b.report.teeth, Some(n));
+        assert!(b.report.volume_difference_percent.unwrap() < 0.6);
+        for k in 0..=32 {
+            let t = 0.001 + 0.998 * k as f64 / 32.;
+            let phase = if name == "helix" {
+                -10. * t
+            } else {
+                13. * (t * TAU / 2.).sin()
+            };
+            let o = V::Z * ((t - 0.5) * 18.);
+            let radial = |angle: f64| {
+                let (s, c) = angle.sin_cos();
+                V::new(c, s, 0.)
+            };
+            for j in 0..n {
+                let pitch = TAU / n as f64;
+                let a = phase.to_radians() + pitch * j as f64;
+                for d in [-0.18, 0., 0.18] {
+                    let r = 2. * n as f64;
+                    assert!(
+                        solid(&b, o + radial(a + d * pitch) * r),
+                        "{name} tooth {j} at {t}"
+                    );
+                    assert!(
+                        !solid(&b, o + radial(a + (d + 0.5) * pitch) * r),
+                        "{name} gap {j} at {t}"
+                    );
+                }
+                assert!(solid(&b, o + radial(a) * (2. * n as f64 + 3.75)));
+                assert!(!solid(
+                    &b,
+                    o + radial(a + pitch * 0.5) * (2. * n as f64 - 4.75)
+                ));
+                assert!(!solid(&b, o + radial(a) * 7.94));
+                assert!(solid(&b, o + radial(a) * 8.06));
+            }
+        }
+    }
+}

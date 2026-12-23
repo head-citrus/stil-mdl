@@ -223,13 +223,12 @@ pub fn check(
         }),
         "Коллизия вышла за границы MDL."
     );
+    let query = physics::Query::new(&hulls);
     for sample in &collision.probes {
-        let hit = hulls
-            .iter()
-            .any(|h| physics::contains(h, sample.point, 0.00005));
+        let hit = query.hit(sample.point, 0.00005);
         ensure!(
             hit == sample.solid,
-            "Проверка PHY обнаружила отсутствующий зуб или закрытый зазор."
+            "Проверка PHY обнаружила пропуск стенки, потерю зуба или закрытый зазор."
         );
     }
     Ok(Scene {

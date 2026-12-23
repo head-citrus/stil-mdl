@@ -11,6 +11,8 @@ use glam::{DMat3, DVec2 as P, DVec3 as V};
 use mdlc::phy::PhyHull;
 use std::collections::{BTreeMap, HashMap};
 
+mod sweep;
+
 struct Layer {
     lo: f64,
     hi: f64,
@@ -288,9 +290,18 @@ impl Profile {
                 self.basis * v
             }
         };
+        if !self.straight {
+            let mut projected = mesh.clone();
+            for p in &mut projected.points {
+                *p = to_model(self.basis.transpose() * *p);
+            }
+            let cut = sweep::build(&projected, &self.layers, shift, limit)?;
+            *mesh = projected;
+            return Ok(cut);
+        }
         let volume = mesh.volume();
         let mut best = None;
-        let mut cost = f64::INFINITY;
+
         let mut last_error = None;
         let max_tol = gear.as_ref().map_or(0.6, |g| (g.depth * 0.06).min(0.48));
         // A fine circle can require hundreds of pieces to describe the
@@ -311,17 +322,13 @@ impl Profile {
             };
             let got: f64 = hulls.iter().map(super::physics::volume).sum();
             let delta = (got / volume - 1.).abs();
-            if !delta.is_finite() || delta > if self.straight { 0.018 } else { 0.09 } {
+            if !delta.is_finite() || delta > 0.018 {
                 continue;
             }
-            let parts = hulls.len();
-            let verts: usize = hulls.iter().map(|h| h.vertices.len()).sum();
-            let score = parts as f64 + verts as f64 * 0.021 + tol * 92. + delta * 1150.;
-            if score < cost {
-                cost = score;
+            // Start at STL precision. Only relax the chord tolerance
+            // when the finer partition does not fit in the PHY budget.
+            if hulls.iter().all(|h| crate::physics::verify_hull(h).is_ok()) {
                 best = Some((tol, hulls));
-            }
-            if (parts <= 32 && verts < 380) || tol >= 0.105 && parts <= 70 {
                 break;
             }
         }

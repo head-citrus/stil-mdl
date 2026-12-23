@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
-use stl_mdl::{Material, Settings, Size, convert};
+use stl_mdl::{Material, Settings, Size, output::batch};
 
 const HELP: &str = r#"STL → MDL / Garry's Mod
 stl-mdl --cli [--out DIR] [--size HU | --scale HU_PER_UNIT] [--mass KG]
@@ -45,20 +45,25 @@ fn run_cli(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
     }
     ensure!(!files.is_empty(), "{HELP}");
-    let mut failed = false;
-    for file in files {
-        let dir = out.clone().unwrap_or_else(|| default_target(&file));
-        let result = convert(&file, settings, |_| {}).and_then(|b| {
-            let path = b.save(&dir)?;
-            println!("{}", serde_json::json!({"addon":path,"report":b.report}));
-            Ok(())
-        });
-        if let Err(e) = result {
-            failed = true;
-            eprintln!("{} — {e:#}", file.display());
-        }
+    let mut reports = Vec::new();
+    let dir = out.unwrap_or_else(|| default_target(&files[0]));
+    let path = batch(
+        &files,
+        &dir,
+        settings,
+        |_, _| {},
+        |i, result| match result {
+            Ok((report, _)) => reports.push(report),
+            Err(e) => eprintln!("{} — {e:#}", files[i].display()),
+        },
+    )?;
+    for report in &reports {
+        println!("{}", serde_json::json!({"addon":path,"report":report}));
     }
-    ensure!(!failed, "Не все файлы удалось преобразовать.");
+    ensure!(
+        reports.len() == files.len(),
+        "Не все файлы удалось преобразовать."
+    );
     Ok(())
 }
 
@@ -66,27 +71,10 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(windows)]
     if args.iter().all(|s| !s.to_string_lossy().starts_with('-')) {
-        let files = if args.is_empty() {
-            rfd::FileDialog::new()
-                .add_filter("STL", &["stl"])
-                .pick_files()
-                .unwrap_or_default()
-        } else {
-            args.into_iter().map(PathBuf::from).collect()
-        };
-        for file in files {
-            let result = convert(&file, Settings::default(), |_| {})
-                .and_then(|b| b.save(&default_target(&file)));
-            let msg = match result {
-                Ok(p) => format!("Готово\n{}", p.display()),
-                Err(e) => format!("Ошибка\n{e:#}"),
-            };
-            rfd::MessageDialog::new()
-                .set_title("STL → MDL")
-                .set_description(msg)
-                .show();
-        }
-        return Ok(());
+        return gui::run(args.into_iter().map(PathBuf::from).collect());
     }
     run_cli(args)
 }
+
+#[cfg(windows)]
+mod gui;

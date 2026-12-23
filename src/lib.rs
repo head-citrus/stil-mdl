@@ -199,9 +199,9 @@ fn build(
             input.topology.boundary, input.topology.non_manifold
         ));
     }
-    if col.method == Method::Vhacd || col.method == Method::SampledProfile {
+    if matches!(col.method, Method::Vhacd | Method::Swept | Method::Tangents) {
         warnings.push(
-            "Приближённая коллизия. Проверьте мелкие вырезы и зазоры в режиме «Физика».".into(),
+            "Приближённая коллизия. Проверьте мелкие вырезы и зазоры в режиме «Коллизия».".into(),
         );
     }
     if col.hulls.len() > 80 {
@@ -216,20 +216,21 @@ fn build(
     }
     let samples = gaps.samples(col.tolerance);
     let misses = gaps.misses(&col.hulls, col.tolerance);
-    if misses == 0 {
-        col.probes.extend(samples);
-    } else {
-        ensure!(
-            misses * 100 < samples.len() * 6 && input.topology.cavities == 0,
-            "Коллизия перекрывает зазоры ({} из {} проверок). Упростите скругления в исходной модели.",
-            misses,
-            samples.len()
-        );
-        warnings.push(format!(
-            "Возможны перекрытия в узких местах ({} из {} проб). Проверьте коллизию.",
-            misses,
-            samples.len()
-        ));
+    ensure!(
+        misses == 0,
+        "Коллизия перекрывает зазоры ({} из {} проверок). Файлы не записаны.",
+        misses,
+        samples.len()
+    );
+    col.probes.extend(samples);
+    if matches!(
+        col.method,
+        Method::Profile | Method::Layers | Method::Planes
+    ) {
+        col.probes
+            .extend(gaps.walls((col.tolerance * 2.).max(0.012)));
+    } else if col.method == Method::Tangents {
+        col.probes.extend(gaps.walls(0.85));
     }
     for p in &mut input.mesh.points {
         *p *= factor;

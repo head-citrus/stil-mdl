@@ -14,6 +14,7 @@ struct Gap {
     start: V,
     direction: V,
     width: f64,
+    wall: f64,
 }
 
 #[derive(Default)]
@@ -29,7 +30,7 @@ impl Clearances {
         // Shoot from the material side out into air. On a wall of a bore
         // this finds the opposite wall. On an outer face it normally misses.
         // Never launch exactly on a surface or from a vertex shared by faces.
-        let skip = mesh.faces.len().div_ceil(3072);
+        let skip = mesh.faces.len().div_ceil(12288);
         for &face in mesh.faces.iter().step_by(skip) {
             let t = mesh.tri(face);
             // Do not aim at the matching diagonal on the opposite wall
@@ -51,7 +52,14 @@ impl Clearances {
             }
             let width = hit.time_of_impact as f64 + 0.0004;
             if width > 0.005 && width.is_finite() {
+                // Measure the solid side as well. A missing wall would
+                // otherwise pass every empty-space probe.
+                let inward = Ray::new((start - direction * 0.0004).as_vec3(), -direction.as_vec3());
+                let wall = surface
+                    .cast_local_ray(&inward, 180., false)
+                    .map_or(0., |t| t as f64 + 0.0004);
                 gaps.push(Gap {
+                    wall,
                     start,
                     direction,
                     width,
@@ -81,10 +89,33 @@ impl Clearances {
         result
     }
 
+    /// Check both sides close to the actual facets, independent of the
+    /// size of the void. Avoid crossing through a thin wall or a nearby
+    /// opposing face when the local clearance is less than the offset.
+    pub fn walls(&self, offset: f64) -> Vec<Probe> {
+        let mut probes = Vec::new();
+        for g in &self.0 {
+            if g.width > 2. * offset {
+                probes.push(Probe {
+                    point: g.start + g.direction * offset,
+                    solid: false,
+                });
+            }
+            if g.wall > 2. * offset {
+                probes.push(Probe {
+                    point: g.start - g.direction * offset,
+                    solid: true,
+                });
+            }
+        }
+        probes
+    }
+
     pub fn misses(&self, hulls: &[PhyHull], tol: f64) -> usize {
+        let query = physics::Query::new(hulls);
         self.samples(tol)
             .into_iter()
-            .filter(|p| hulls.iter().any(|h| physics::contains(h, p.point, 0.00002)))
+            .filter(|p| query.hit(p.point, 0.00002))
             .count()
     }
 }

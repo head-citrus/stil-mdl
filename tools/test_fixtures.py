@@ -50,3 +50,10 @@ save("elbow", box() - bore(6, 32, 90) - bore(6, 32, 0))
 save("step", bore(35, 128, h=10) + bore(18, 96, h=23) - bore(9, 80))
 save("tube", bore(35, 144, h=46) - bore(32, 144))
 save("boss", box() + box(16, 30, 24).translate((22, 7, 17)) - bore(4, 32, 0, 22, 7))
+
+# A square socket blending into circular lobes, with a round through bore.
+cube = box(60, 60, 60)
+socket = box(24, 24, 32) + bore(15, 128, h=32)
+save("socket", cube - socket.translate((0, 0, 16)) - bore(8, 96))
+save("sealed_socket", cube - socket)
+save("dense_void", cube - M.sphere(17, 64))

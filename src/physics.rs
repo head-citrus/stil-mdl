@@ -11,25 +11,28 @@ use serde::Serialize;
 
 type Hull = PhyHull;
 /// Application performance budget, not an engine format limit.
-pub const MAX_HULLS: usize = 192;
+pub const MAX_HULLS: usize = 768;
+const STANDARD_BUDGET: usize = 384;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
 pub enum Method {
     Solid,
     Planes,
+    Tangents,
     Profile,
     Layers,
-    SampledProfile,
+    Swept,
     Vhacd,
 }
 impl Method {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Tangents => "Плоскости полости",
             Self::Planes => "Грани и полости",
             Self::Solid => "Выпуклая форма",
             Self::Profile => "Контур детали",
             Self::Layers => "Ступенчатый профиль",
-            Self::SampledProfile => "Сечения зубчатого венца",
+            Self::Swept => "По траектории зубьев",
             Self::Vhacd => "Объёмное разбиение",
         }
     }
@@ -62,6 +65,31 @@ pub fn contains(h: &Hull, q: V, tol: f64) -> bool {
         let n = (b - a).cross(c - a);
         n.dot(q - a) <= tol * n.length()
     })
+}
+
+/// Broad phase for the thousands of independent STL and binary probes.
+pub(crate) struct Query<'a>(Vec<(V, V, &'a Hull)>);
+impl<'a> Query<'a> {
+    pub fn new(hulls: &'a [Hull]) -> Self {
+        Self(
+            hulls
+                .iter()
+                .map(|h| {
+                    let (lo, hi) = crate::mesh::bounds(
+                        h.vertices.iter().map(|&v| Vec3::from_array(v).as_dvec3()),
+                    );
+                    (lo, hi, h)
+                })
+                .collect(),
+        )
+    }
+
+    pub fn hit(&self, p: V, tol: f64) -> bool {
+        let pad = V::splat(tol);
+        self.0.iter().any(|&(lo, hi, h)| {
+            p.cmpge(lo - pad).all() && p.cmple(hi + pad).all() && contains(h, p, tol)
+        })
+    }
 }
 
 pub fn verify_hull(h: &Hull) -> Result<()> {
@@ -157,7 +185,7 @@ pub fn reduce_mesh(mesh: &Mesh, target: usize, error: f32) -> Mesh {
     mesh.piece(&faces)
 }
 
-fn convex(mesh: &Mesh) -> bool {
+pub(crate) fn convex(mesh: &Mesh) -> bool {
     // A closed oriented polyhedron is convex iff all local dihedral
     // angles are convex. This avoids mistaking a small bore for noise.
     let mut opposite = std::collections::HashMap::new();
@@ -181,14 +209,31 @@ fn convex(mesh: &Mesh) -> bool {
 /// triangles with the resulting cells instead of exporting voxel corners.
 fn decompose(mesh: &Mesh, limit: usize, closed: bool) -> Result<(Vec<Hull>, bool)> {
     let v = mesh.volume();
+    if closed && convex(mesh) && mesh.points.len() <= 1900 {
+        // Keep all original facets, including shallow bevels. Re-hulling
+        // sampled directions loses small edges even on a convex object.
+        let hull = Hull {
+            vertices: mesh.points.iter().map(|p| p.as_vec3().to_array()).collect(),
+            faces: mesh.faces.clone(),
+        };
+        if verify_hull(&hull).is_ok() {
+            return Ok((vec![hull], false));
+        }
+    }
     let work = reduce_mesh(mesh, 36000, 0.0008);
     let points: Vec<_> = work.points.iter().map(|v| v.as_vec3()).collect();
     if closed && convex(mesh) {
-        return Ok((vec![reduced_hull(&points, 256)?], false));
+        return Ok((vec![reduced_hull(&points, 1024)?], true));
     }
+    let clearances = if closed {
+        crate::clearance::Clearances::from_mesh(mesh)?
+    } else {
+        Default::default()
+    };
     let mut best = None;
     let mut score = f64::INFINITY;
-    for (resolution, concavity, parts) in [(56, 0.0025, 32), (80, 0.0007, 64)] {
+    for (resolution, concavity, parts) in [(64, 0.001, 48), (88, 0.00035, 96), (112, 0.00012, 192)]
+    {
         let params = VHACDParameters {
             resolution,
             concavity,
@@ -222,15 +267,15 @@ fn decompose(mesh: &Mesh, limit: usize, closed: bool) -> Result<(Vec<Hull>, bool
         if hulls.len() == 1 && (delta > 0.005 || !closed) {
             continue;
         }
-        if delta > 0.45 {
+        if delta > 0.12 || clearances.misses(&hulls, 0.) != 0 {
             continue;
         }
-        let cost = delta + 0.00045 * hulls.len() as f64;
+        let cost = delta + 0.00005 * hulls.len() as f64;
         if cost < score {
             score = cost;
             best = Some(hulls);
         }
-        if delta < 0.035 && best.is_some() {
+        if delta < 0.005 && best.is_some() {
             break;
         }
     }
@@ -239,7 +284,14 @@ fn decompose(mesh: &Mesh, limit: usize, closed: bool) -> Result<(Vec<Hull>, bool
 
 pub fn build(input: &mut Input) -> Result<Collision> {
     if let Some(profile) = Profile::detect(&input.mesh) {
-        match profile.build(&mut input.mesh, MAX_HULLS) {
+        match profile.build(
+            &mut input.mesh,
+            if profile.straight {
+                STANDARD_BUDGET
+            } else {
+                MAX_HULLS
+            },
+        ) {
             Ok(Cut {
                 hulls,
                 gear,
@@ -249,7 +301,7 @@ pub fn build(input: &mut Input) -> Result<Collision> {
                 straight,
             }) => {
                 let method = if !straight {
-                    Method::SampledProfile
+                    Method::Swept
                 } else if layers > 1 {
                     Method::Layers
                 } else {
@@ -278,6 +330,19 @@ pub fn build(input: &mut Input) -> Result<Collision> {
             return Ok(Collision {
                 hulls,
                 method: Method::Planes,
+                layers: 0,
+                tolerance: 0.,
+                gear: None,
+                probes: Vec::new(),
+            });
+        }
+        if input.topology.cavities == 1
+            && input.topology.parts.len() == 2
+            && let Ok(hulls) = crate::solid::subtract_convex(input, STANDARD_BUDGET)
+        {
+            return Ok(Collision {
+                hulls,
+                method: Method::Tangents,
                 layers: 0,
                 tolerance: 0.,
                 gear: None,

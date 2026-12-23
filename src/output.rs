@@ -3,7 +3,7 @@ use crate::{
     readback::Scene,
     source::{self, Source},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -73,6 +73,7 @@ pub(crate) fn model_id(name: &str, hash: u32, surface: &str, factor: f64, mass: 
     let mut crc = crc32fast::Hasher::new();
     crc.update(env!("CARGO_PKG_VERSION").as_bytes());
     crc.update(&hash.to_le_bytes());
+    crc.update(name.as_bytes());
     crc.update(surface.as_bytes());
     crc.update(&(factor as f32).to_le_bytes());
     crc.update(&mass.to_le_bytes());
@@ -81,11 +82,7 @@ pub(crate) fn model_id(name: &str, hash: u32, surface: &str, factor: f64, mass: 
 
 impl Bundle {
     pub(crate) fn new(id: String, files: Source, report: Report) -> Self {
-        let addon = serde_json::json!({"title":format!("STL - {id}"),"type":"model","tags":["build"],"ignore":[]});
-        let mut assets = vec![(
-            "addon.json".into(),
-            serde_json::to_vec_pretty(&addon).unwrap(),
-        )];
+        let mut assets = Vec::new();
         for (ext, bytes) in [
             ("mdl", files.mdl),
             ("vvd", files.vvd),
@@ -110,49 +107,116 @@ impl Bundle {
         }
     }
 
-    /// The source file and the game are never altered by conversion.
-    /// Stage on the destination volume, verify the bytes, publish as a
-    /// directory. A matching export is idempotent. User edits are kept.
     pub fn save(&self, parent: &Path) -> Result<PathBuf> {
-        let target = parent.join(format!("stl_{}", self.id));
+        let mut pack = Pack::new(parent)?;
+        pack.add(self)?;
+        pack.finish()
+    }
+}
+
+/// Stage all six assets per model on the destination volume. Keep only the
+/// paths in memory between models. A write failure drops the whole staging
+/// directory, so no incomplete model is ever published.
+struct Pack {
+    dir: tempfile::TempDir,
+    ids: std::collections::BTreeSet<String>,
+    names: Vec<String>,
+}
+
+impl Pack {
+    fn new(parent: &Path) -> Result<Self> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Не удалось создать {}", parent.display()))?;
-        if target.try_exists()? {
-            if self.matches(&target)? {
-                return Ok(target);
-            }
-            bail!(
-                "В папке {} уже есть другие файлы. Укажите другую папку вывода.",
-                target.display()
-            );
-        }
-        let staging = tempfile::Builder::new()
+        let dir = tempfile::Builder::new()
             .prefix(".stl_mdl_")
             .tempdir_in(parent)
             .context("Нет доступа к папке вывода. Выберите доступную папку.")?;
-        for (name, bytes) in &self.assets {
-            let path = staging.path().join(name);
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(&path, bytes).with_context(|| format!("Не удалось записать {name}"))?;
-        }
-        ensure!(
-            self.matches(staging.path())?,
-            "Ошибка проверки записанных файлов."
-        );
-        fs::rename(staging.path(), &target).context("Не удалось сохранить папку аддона.")?;
-        Ok(target)
+        Ok(Self {
+            dir,
+            ids: Default::default(),
+            names: Vec::new(),
+        })
     }
 
-    fn matches(&self, dir: &Path) -> Result<bool> {
-        for (name, bytes) in &self.assets {
-            let path = dir.join(name);
-            if !path.is_file()
-                || path.metadata()?.len() != bytes.len() as u64
-                || fs::read(&path)? != *bytes
-            {
-                return Ok(false);
-            }
+    fn put(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.dir.path().join(name);
+        if !path.try_exists()? {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, bytes).with_context(|| format!("Не удалось записать {name}"))?;
+            self.names.push(name.to_string());
         }
-        Ok(true)
+        ensure!(
+            fs::read(&path)? == bytes,
+            "Конфликт имён или ошибка записи {name}."
+        );
+        Ok(())
     }
+
+    fn add(&mut self, b: &Bundle) -> Result<()> {
+        for (name, bytes) in &b.assets {
+            self.put(name, bytes)?;
+        }
+        self.ids.insert(b.id.clone());
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<PathBuf> {
+        let first = self
+            .ids
+            .first()
+            .context("Нет готовых моделей для сохранения.")?;
+        let id = if self.ids.len() == 1 {
+            first.clone()
+        } else {
+            let mut crc = crc32fast::Hasher::new();
+            for key in &self.ids {
+                crc.update(key.as_bytes());
+                crc.update(&[0]);
+            }
+            format!("pack_{}_{:08x}", self.ids.len(), crc.finalize())
+        };
+        let addon = serde_json::json!({"title":format!("STL - {id}"),"type":"model","tags":["build"],"ignore":[]});
+        self.put("addon.json", &serde_json::to_vec_pretty(&addon)?)?;
+        let target = self.dir.path().with_file_name(format!("stl_{id}"));
+        if target.try_exists()? {
+            for name in &self.names {
+                let file = target.join(name);
+                ensure!(
+                    file.is_file() && fs::read(file)? == fs::read(self.dir.path().join(name))?,
+                    "В папке {} уже есть другие файлы. Укажите другую папку вывода.",
+                    target.display()
+                );
+            }
+        } else {
+            fs::rename(self.dir.path(), &target).context("Не удалось сохранить папку аддона.")?;
+        }
+        Ok(target)
+    }
+}
+
+/// One invocation, one addon. Keep the compiler serial (it uses a source
+/// cache); hand off only the decoded preview and report to the caller.
+pub fn batch(
+    files: &[PathBuf],
+    parent: &Path,
+    settings: crate::Settings,
+    progress: impl Fn(usize, crate::Stage),
+    mut completed: impl FnMut(usize, Result<(Report, Scene)>),
+) -> Result<PathBuf> {
+    let mut pack = Pack::new(parent)?;
+    for (i, file) in files.iter().enumerate() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::convert(file, settings, |stage| progress(i, stage))
+        }))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка обработки геометрии STL.")));
+        match result {
+            Ok(b) => {
+                progress(i, crate::Stage::Save);
+                pack.add(&b)?;
+                completed(i, Ok((b.report, b.scene)));
+            }
+            Err(err) => completed(i, Err(err)),
+        }
+    }
+    pack.finish()
 }

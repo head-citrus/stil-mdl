@@ -159,12 +159,43 @@ impl Cell {
             points.len() >= 4 && points.len() <= 256,
             "Вырожденная ячейка разбиения."
         );
-        let h = PhyHull::from_points(
-            &points
+        let vertices: Vec<_> = points.iter().map(|p| p.as_vec3().to_array()).collect();
+        if let Ok(h) = PhyHull::from_points(&vertices)
+            && verify_hull(&h).is_ok()
+        {
+            return Ok(h);
+        }
+        // QuickHull works in f32. On thin wedges along a drill, distances
+        // normal to the wall may disappear compared to the length of the
+        // drill. Condition in a local affine frame, then restore the exact
+        // original vertices without applying an inverse f32 transform.
+        let o = points[0];
+        let farthest = |axis: V| {
+            points
                 .iter()
-                .map(|p| p.as_vec3().to_array())
-                .collect::<Vec<_>>(),
-        )?;
+                .map(|p| *p - o)
+                .map(|p| p - axis * axis.dot(p))
+                .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+                .unwrap()
+        };
+        let x = farthest(V::ZERO).normalize();
+        let y = farthest(x).normalize();
+        let basis = glam::DMat3::from_cols(x, y, x.cross(y)).transpose();
+        let local: Vec<_> = points.iter().map(|p| basis * (*p - o)).collect();
+        let (lo, hi) = bounds(local.iter().copied());
+        ensure!((hi - lo).min_element() > EPS, "Нулевая толщина ячейки.");
+        let scaled: Vec<_> = local
+            .iter()
+            .map(|p| ((*p - lo) / (hi - lo)).as_vec3().to_array())
+            .collect();
+        let mut h = PhyHull::from_points(&scaled)?;
+        for p in &mut h.vertices {
+            let i = scaled
+                .iter()
+                .position(|v| v == p)
+                .ok_or_else(|| anyhow::anyhow!("Потеряна вершина ячейки."))?;
+            *p = vertices[i];
+        }
         verify_hull(&h)?;
         Ok(h)
     }
@@ -343,4 +374,79 @@ fn intersecting_channels() {
     let vol: f64 = h.iter().map(volume).sum();
     println!("{} hulls and {vol} volume", h.len());
     assert!((vol / input.mesh.volume() - 1.).abs() < 0.0001);
+}
+
+/// A dense convex void can have thousands of inward-facing facets. Cut
+/// material away from the outside in, one supporting plane at a time.
+/// Every exported leaf is separated from the *entire* original void by
+/// its plane. Stopping early can only enlarge the empty space.
+pub fn subtract_convex(input: &crate::mesh::Input, limit: usize) -> Result<Vec<PhyHull>> {
+    let mesh = &input.mesh;
+    let mut shells: Vec<_> = input
+        .topology
+        .parts
+        .iter()
+        .map(|r| {
+            let m = mesh.piece(&mesh.faces[r.clone()]);
+            let v: f64 = m
+                .faces
+                .iter()
+                .map(|&f| crate::mesh::signed_volume(m.tri(f)))
+                .sum();
+            (v, m)
+        })
+        .collect();
+    shells.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (inner, outer) = shells.split_at_mut(1);
+    ensure!(
+        inner[0].0 < 0. && outer[0].0 > 0.,
+        "Нет внутренней оболочки."
+    );
+    let (hole, body) = (&mut inner[0].1, &outer[0].1);
+    for f in &mut hole.faces {
+        f.swap(0, 1);
+    }
+    ensure!(
+        crate::physics::convex(body) && crate::physics::convex(hole),
+        "Невыпуклая оболочка."
+    );
+    let mut cell = Cell(body.faces.iter().map(|&f| body.tri(f).to_vec()).collect());
+    // Farthest-first normal sampling covers curved walls without giving
+    // extra weight to densely tessellated patches.
+    let mut directions: Vec<_> = hole.faces.iter().map(|&f| (hole.normal(f), 2.)).collect();
+    let mut hulls = Vec::new();
+    for _ in 0..limit {
+        let Some((i, &(n, distance))) = directions
+            .iter()
+            .enumerate()
+            .max_by(|a, b| f64::total_cmp(&a.1.1, &b.1.1))
+        else {
+            break;
+        };
+        if distance < 1e-10 {
+            break;
+        }
+        directions.swap_remove(i);
+        for (dir, nearest) in &mut directions {
+            *nearest = nearest.min(1. - dir.dot(n));
+        }
+        let d = hole
+            .points
+            .iter()
+            .map(|p| n.dot(*p))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let [inside, outside] = cell.split(Plane { n, d });
+        cell = inside.ok_or_else(|| anyhow::anyhow!("Потеряна полость."))?;
+        if let Some(piece) = outside
+            && let Ok(h) = piece.hull()
+        {
+            hulls.push(h);
+        }
+    }
+    let got: f64 = hulls.iter().map(volume).sum();
+    ensure!(
+        (got / mesh.volume() - 1.).abs() < 0.01,
+        "Слишком большая погрешность стенок."
+    );
+    Ok(hulls)
 }
