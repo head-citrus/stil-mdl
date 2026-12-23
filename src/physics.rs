@@ -16,6 +16,7 @@ pub const MAX_HULLS: usize = 192;
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
 pub enum Method {
     Solid,
+    Planes,
     Profile,
     Layers,
     SampledProfile,
@@ -24,6 +25,7 @@ pub enum Method {
 impl Method {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Planes => "Грани и полости",
             Self::Solid => "Выпуклая форма",
             Self::Profile => "Контур детали",
             Self::Layers => "Ступенчатый профиль",
@@ -271,6 +273,22 @@ pub fn build(input: &mut Input) -> Result<Collision> {
         }
     }
     let closed = input.topology.boundary == 0 && input.topology.non_manifold == 0;
+    if closed && !convex(&input.mesh) {
+        if let Ok(hulls) = crate::solid::partition(&input.mesh, MAX_HULLS) {
+            return Ok(Collision {
+                hulls,
+                method: Method::Planes,
+                layers: 0,
+                tolerance: 0.,
+                gear: None,
+                probes: Vec::new(),
+            });
+        }
+        ensure!(
+            input.topology.cavities == 0,
+            "Не удалось точно разложить закрытую полость. Уменьшите детализацию стенок в CAD."
+        );
+    }
     let mut hulls = Vec::new();
     let mut approx = false;
     if closed && input.topology.parts.len() > 1 {

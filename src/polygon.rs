@@ -209,7 +209,22 @@ pub fn partition(loops: &[Loop], tol: f64) -> Result<Vec<Loop>> {
         "Недопустимое число контуров."
     );
     let original = parents(loops);
-    let rings: Vec<_> = loops.iter().map(|l| simplify(l, tol)).collect();
+    // Limit the error relative to each individual contour. Using the
+    // overall span alone can turn a pin bore into a four-sided opening.
+    // The final tiers allow a coarser fit for perforated plates.
+    let rings: Vec<_> = loops
+        .iter()
+        .map(|l| {
+            let (lo, hi) = l
+                .iter()
+                .fold((P::INFINITY, P::NEG_INFINITY), |(lo, hi), &p| {
+                    (lo.min(p), hi.max(p))
+                });
+            let fraction = if tol < 0.3 { 0.011 } else { 0.040 };
+            let local = (hi - lo).min_element() * fraction;
+            simplify(l, tol.min(local))
+        })
+        .collect();
     ensure!(
         rings.iter().map(Vec::len).sum::<usize>() <= 16000,
         "Слишком сложное сечение."

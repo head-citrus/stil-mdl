@@ -20,6 +20,7 @@ pub struct Topology {
     pub repaired: usize,
     pub boundary: usize,
     pub non_manifold: usize,
+    pub cavities: usize,
 }
 
 pub struct Input {
@@ -80,6 +81,57 @@ impl Mesh {
         (b - a).cross(c - a).normalize_or_zero()
     }
 
+    /// Shells inside another closed shell bound voids. Determine nesting
+    /// with a solid-angle winding test on one face centroid, not the box
+    /// centre (which may itself lie in a hole of a nonconvex part).
+    fn orient_shells(&mut self, top: &mut Topology, changes: &[usize]) -> Result<()> {
+        ensure!(
+            top.parts.len() <= 1024,
+            "В STL больше 1024 отдельных оболочек. Разделите сборку."
+        );
+        let boxes: Vec<_> = top
+            .parts
+            .iter()
+            .map(|r| bounds(self.faces[r.clone()].iter().flat_map(|&f| self.tri(f))))
+            .collect();
+        for (i, r) in top.parts.iter().enumerate() {
+            let tri = self.tri(self.faces[r.start]);
+            let p = (tri[0] + tri[1] + tri[2]) / 3.;
+            let mut inside = false;
+            for (j, other) in top.parts.iter().enumerate() {
+                if i == j
+                    || boxes[i].0.cmplt(boxes[j].0).any()
+                    || boxes[i].1.cmpgt(boxes[j].1).any()
+                {
+                    continue;
+                }
+                let angle: f64 = self.faces[other.clone()]
+                    .iter()
+                    .map(|&face| {
+                        let [a, b, c] = self.tri(face).map(|v| v - p);
+                        let det = a.dot(b.cross(c));
+                        let denominator = a.length() * b.length() * c.length()
+                            + a.dot(b) * c.length()
+                            + b.dot(c) * a.length()
+                            + c.dot(a) * b.length();
+                        2. * det.atan2(denominator)
+                    })
+                    .sum();
+                if angle.abs() > std::f64::consts::TAU {
+                    inside = !inside;
+                }
+            }
+            if inside {
+                for f in &mut self.faces[r.clone()] {
+                    f.swap(0, 1);
+                }
+                top.repaired = top.repaired - changes[i] + (r.len() - changes[i]);
+                top.cavities += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Keep a face's winding consistent with its neighbours, ignoring the
     /// notoriously unreliable normal fields in both encodings of STL.
     fn orient(&mut self, top: &mut Topology) -> Result<()> {
@@ -109,6 +161,7 @@ impl Mesh {
         drop(edges);
         let mut flip = vec![None; self.faces.len()];
         let mut output = Vec::with_capacity(self.faces.len());
+        let mut changes = Vec::new();
         let mut stack = Vec::new();
         for start in 0..self.faces.len() {
             if flip[start].is_some() {
@@ -151,9 +204,13 @@ impl Mesh {
                 changed = output.len() - first - changed;
             }
             top.repaired += changed;
+            changes.push(changed);
             top.parts.push(first..output.len());
         }
         self.faces = output;
+        if top.parts.len() > 1 && top.boundary == 0 && top.non_manifold == 0 {
+            self.orient_shells(top, &changes)?;
+        }
         ensure!(
             !self.faces.is_empty(),
             "В файле нет треугольников ненулевой площади."

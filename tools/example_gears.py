@@ -1,4 +1,5 @@
 """Regenerate the two included involute test STLs. Python standard library only."""
+
 import math
 import struct
 from pathlib import Path
@@ -39,8 +40,9 @@ def ring(teeth, module=4.0):
 def gear(teeth):
     outer = ring(teeth)
     n = len(outer)
-    bore = [(8 * math.cos(a), 8 * math.sin(a))
-            for a in (math.atan2(y,x) for x,y in outer)]
+    bore = [
+        (8 * math.cos(a), 8 * math.sin(a)) for a in (math.atan2(y, x) for x, y in outer)
+    ]
     faces = []
     for i in range(n):
         j = (i + 1) % n
@@ -49,19 +51,23 @@ def gear(teeth):
         # The bore samples follow the tooth sector. Its high angular
         # resolution also exercises the automatic chord simplifier.
         for u, v in [(a, b), (d, c)]:
-            faces += [[(*u,-5), (*v,-5), (*v,5)], [(*u,-5), (*v,5), (*u,5)]]
-        for tri in [(a,b,c),(b,d,c)]:
-            faces += [[(*p,5) for p in tri], [(*p,-5) for p in reversed(tri)]]
-    data = bytearray(struct.pack("<80sI", b"STL to MDL | involute spur gear", len(faces)))
-    for a,b,c in faces:
-        u=[x-y for x,y in zip(b,a)]
-        v=[x-y for x,y in zip(c,a)]
-        normal=[u[i-2]*v[i-1]-u[i-1]*v[i-2] for i in range(3)]
-        length=math.hypot(*normal)
-        data += struct.pack("<12fH", *(x/length for x in normal), *a, *b, *c, 0)
+            faces += [[(*u, -5), (*v, -5), (*v, 5)], [(*u, -5), (*v, 5), (*u, 5)]]
+        for tri in [(a, b, c), (b, d, c)]:
+            faces += [[(*p, 5) for p in tri], [(*p, -5) for p in reversed(tri)]]
+    data = bytearray(
+        struct.pack("<80sI", b"STL to MDL | involute spur gear", len(faces))
+    )
+    for a, b, c in faces:
+        u = [x - y for x, y in zip(b, a)]
+        v = [x - y for x, y in zip(c, a)]
+        normal = [u[i - 2] * v[i - 1] - u[i - 1] * v[i - 2] for i in range(3)]
+        length = math.hypot(*normal)
+        data += struct.pack("<12fH", *(x / length for x in normal), *a, *b, *c, 0)
     return data
 
 
 if __name__ == "__main__":
-    for count in (16,24):
-        (Path(__file__).resolve().parents[1] / "examples" / f"gear_{count}.stl").write_bytes(gear(count))
+    for count in (16, 24):
+        (
+            Path(__file__).resolve().parents[1] / "examples" / f"gear_{count}.stl"
+        ).write_bytes(gear(count))

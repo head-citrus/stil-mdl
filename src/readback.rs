@@ -188,31 +188,40 @@ pub fn check(
         hulls.len() == collision.hulls.len(),
         "Составная коллизия потеряла часть геометрии."
     );
+    // Quantise expected coordinates through IVP's metres representation
+    // before comparing exact vertex sets. Two X values may round to the
+    // same f32 in metres and change the order of near-vertical walls.
+    let key = |h: &PhyHull, original: bool| {
+        let mut v = h
+            .vertices
+            .iter()
+            .map(|p| {
+                let p = Vec3::from_array(*p);
+                let rounded = if original { p * 0.0254 / 0.0254 } else { p };
+                rounded.to_array().map(f32::to_bits)
+            })
+            .collect::<Vec<_>>();
+        v.sort_unstable();
+        v
+    };
     let mut expected = collision
         .hulls
         .iter()
-        .flat_map(|h| h.vertices.iter())
-        .map(|p| Vec3::from_array(*p))
+        .map(|h| key(h, true))
         .collect::<Vec<_>>();
-    let mut actual = hulls
-        .iter()
-        .flat_map(|h| h.vertices.iter())
-        .map(|p| Vec3::from_array(*p))
-        .collect::<Vec<_>>();
-    for set in [&mut expected, &mut actual] {
-        set.sort_by(|a, b| {
-            a.x.total_cmp(&b.x)
-                .then(a.y.total_cmp(&b.y))
-                .then(a.z.total_cmp(&b.z))
-        });
-    }
+    let mut actual = hulls.iter().map(|h| key(h, false)).collect::<Vec<_>>();
+    expected.sort_unstable();
+    actual.sort_unstable();
     ensure!(
-        expected.len() == actual.len()
-            && actual
-                .iter()
-                .zip(&expected)
-                .all(|(p, q)| p.distance(*q) < 0.0002 && p.cmpge(min).all() && p.cmple(max).all()),
-        "Коллизия смещена относительно исходного профиля."
+        actual == expected,
+        "Вершины частей PHY не совпали с расчётным профилем."
+    );
+    ensure!(
+        hulls.iter().flat_map(|h| &h.vertices).all(|p| {
+            let p = Vec3::from_array(*p);
+            p.cmpge(min).all() && p.cmple(max).all()
+        }),
+        "Коллизия вышла за границы MDL."
     );
     for sample in &collision.probes {
         let hit = hulls

@@ -1,4 +1,5 @@
 //! Automatic STL -> one rigid Garry's Mod prop, with a matching compound PHY.
+mod clearance;
 mod gear;
 pub mod mesh;
 pub mod output;
@@ -6,6 +7,7 @@ pub mod physics;
 mod polygon;
 mod profile;
 pub mod readback;
+mod solid;
 pub mod source;
 pub mod stl;
 
@@ -90,6 +92,8 @@ pub struct Report {
     pub bore_radius_hu: Option<f64>,
     pub pitch_radius_estimate_hu: Option<f64>,
     pub verified_probes: usize,
+    pub internal_shells: usize,
+    pub narrow_gap_estimate_hu: Option<f64>,
     pub warnings: Vec<String>,
 }
 
@@ -149,6 +153,13 @@ fn build(
 ) -> Result<Bundle> {
     progress(Stage::Analyze);
     let mut col = physics::build(&mut input)?;
+    let closed = input.topology.boundary == 0 && input.topology.non_manifold == 0;
+    let gaps = if closed && col.method != Method::Solid {
+        clearance::Clearances::from_mesh(&input.mesh)?
+    } else {
+        clearance::Clearances::default()
+    };
+    let gap = gaps.typical_narrow_width();
     let size = input.mesh.size();
     let longest = size.max_element();
     let factor = match settings.size {
@@ -161,7 +172,8 @@ fn build(
                 // Aim for a hand-sized prop, but avoid sub-unit thickness.
                 (48. / longest)
                     .max(1.6 / size.min_element())
-                    .min(128. / longest)
+                    .max(gap.map_or(0., |w| 1.6 / w))
+                    .min(144. / longest)
             }
         }
         Size::Longest(hu) => hu / longest,
@@ -197,6 +209,28 @@ fn build(
             .push("Много выпуклых частей. Большое число копий увеличит нагрузку на физику.".into());
     }
     progress(Stage::Build);
+    if gap.is_some_and(|w| w * factor < 0.7) {
+        warnings.push(
+            "Очень узкие полости. Для контактов с движущимися предметами увеличьте масштаб.".into(),
+        );
+    }
+    let samples = gaps.samples(col.tolerance);
+    let misses = gaps.misses(&col.hulls, col.tolerance);
+    if misses == 0 {
+        col.probes.extend(samples);
+    } else {
+        ensure!(
+            misses * 100 < samples.len() * 6 && input.topology.cavities == 0,
+            "Коллизия перекрывает зазоры ({} из {} проверок). Упростите скругления в исходной модели.",
+            misses,
+            samples.len()
+        );
+        warnings.push(format!(
+            "Возможны перекрытия в узких местах ({} из {} проб). Проверьте коллизию.",
+            misses,
+            samples.len()
+        ));
+    }
     for p in &mut input.mesh.points {
         *p *= factor;
     }
@@ -224,7 +258,7 @@ fn build(
     }
     let (surface, rgb, density) = settings
         .material
-        .props(col.gear.is_some() || col.layers > 0);
+        .props(col.gear.is_some() || col.layers > 0 || col.method == Method::Planes);
     // A gameplay prior, not an engineering weight estimate. STL carries
     // neither density nor units. Cap auto-mass for usable Sandbox props.
     let auto = (6. * density * (v / 1000.).powf(0.7)).clamp(1., 250.);
@@ -267,6 +301,8 @@ fn build(
             .as_ref()
             .map(|g| g.outer * factor * g.teeth as f64 / (g.teeth + 2) as f64),
         verified_probes: col.probes.len(),
+        internal_shells: input.topology.cavities,
+        narrow_gap_estimate_hu: gap.map(|w| w * factor),
         warnings,
     };
     Ok(Bundle::new(id, files, report))
