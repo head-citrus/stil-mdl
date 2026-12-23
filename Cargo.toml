@@ -1,0 +1,41 @@
+[package]
+name = "stl-mdl"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "STL to Garry's Mod prop converter with automatic compound VPhysics collision"
+repository = "https://github.com/head-citrus/stil-mdl"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+crc32fast = "1.5"
+earcutr = "0.5"
+glam = "0.33"
+mdlc = { git = "https://github.com/MoRanYue/mdlc", rev = "e63c23fd42265b36cbd18f24cf5611b8bdaa343e" }
+meshopt = "0.6.2"
+parry3d = "0.31"
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow"] }
+rfd = { version = "0.15", default-features = false }
+winreg = "0.55"
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+strip = "symbols"
+debug = 0
+
+[profile.dev]
+debug = 0
+incremental = false
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
