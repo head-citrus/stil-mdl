@@ -85,7 +85,7 @@ fn convex(ring: &[usize], points: &[P]) -> bool {
 /// Disjoint material islands are handled separately. Every shared edge
 /// belongs to two triangles. Merging one pair cannot create a new edge.
 /// Keep original ids in the edge list so tie breaking is deterministic.
-fn merge(points: &[P], tris: &[usize]) -> Vec<Loop> {
+pub(crate) fn merge(points: &[P], tris: &[usize]) -> Vec<Loop> {
     let mut polys = Vec::new();
     let mut sides = BTreeMap::new();
     let mut cuts = Vec::new();

@@ -8,7 +8,11 @@ use std::{
     sync::mpsc::{self, Receiver},
     thread,
 };
-use stl_mdl::{Report, Settings, Stage, output::batch, readback::Scene};
+use stl_mdl::{
+    Material, Preview, Report, Settings, Size, Stage,
+    output::{Job, batch_jobs},
+    readback::Scene,
+};
 
 const BASE: Color32 = Color32::from_rgb(21, 28, 39);
 const SIDE: Color32 = Color32::from_rgb(26, 35, 48);
@@ -91,7 +95,7 @@ fn gather(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
                     files.push(f);
                 }
             }
-        } else {
+        } else if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("stl")) {
             files.push(p);
         }
     }
@@ -101,20 +105,77 @@ fn gather(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-type Preview = (Report, Scene);
+struct Entry {
+    path: PathBuf,
+    preview: Option<Preview>,
+    report: Option<Report>,
+    error: Option<String>,
+    checked: bool,
+    material: Material,
+    game_material: Option<String>,
+    length: f64,
+    suggested: f64,
+}
+impl Entry {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            preview: None,
+            report: None,
+            error: None,
+            checked: false,
+            material: Material::Auto,
+            game_material: None,
+            length: 48.,
+            suggested: 48.,
+        }
+    }
+    fn job(&self) -> Option<Job> {
+        Some(Job {
+            path: self.path.clone(),
+            preview_crc: Some(self.preview.as_ref()?.crc),
+            game_material: self.game_material.clone(),
+            settings: Settings {
+                size: Size::Longest(self.length),
+                material: self.material,
+                ..Default::default()
+            },
+        })
+    }
+    fn changed(&mut self) {
+        self.report = None;
+        if self.preview.is_some() {
+            self.error = None;
+        }
+    }
+}
+
 enum Event {
     Progress(usize, Stage),
-    Item(usize, Result<Preview>),
+    Loaded(usize, Result<Preview>),
+    Imported,
+    Item(usize, Result<(Report, Scene)>),
     End(Result<PathBuf>),
 }
+
+#[derive(Default, PartialEq, Clone, Copy)]
+enum Scope {
+    #[default]
+    Current,
+    Checked,
+    All,
+}
+
 #[derive(Default)]
 struct App {
-    demo: Option<Preview>,
-    files: Vec<PathBuf>,
-    results: Vec<Option<Result<Preview>>>,
+    demo: Option<(Report, Scene)>,
+    items: Vec<Entry>,
     selected: usize,
+    scope: Scope,
     progress: Option<(usize, Stage)>,
     worker: Option<Receiver<Event>>,
+    exporting: bool,
+    pending: Vec<PathBuf>,
     destination: Option<PathBuf>,
     addon: Option<PathBuf>,
     error: Option<String>,
@@ -122,34 +183,93 @@ struct App {
     errors_only: bool,
     view: view::View,
     details: bool,
+    reference: Option<Scene>,
+    original_cube: bool,
+    materials: Vec<String>,
+    filter: String,
+}
+
+fn longest(d: [f64; 3]) -> f64 {
+    d.into_iter().fold(0., f64::max)
 }
 
 impl App {
-    fn launch(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
+    fn select(&mut self, i: usize) {
+        self.selected = i;
+        self.scope = Scope::Current;
+        self.details = false;
+        self.view.reset();
+    }
+
+    fn import(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
         if self.worker.is_some() {
+            self.pending.extend(paths);
             return;
         }
-        let files = match gather(paths) {
+        let mut files = match gather(paths) {
             Ok(f) => f,
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
                 return;
             }
         };
+        files.retain(|p| !self.items.iter().any(|e| e.path == *p));
+        if files.is_empty() {
+            return;
+        }
+        let start = self.items.len();
+        self.items.extend(files.iter().cloned().map(Entry::new));
+        self.select(start);
+        self.addon = None;
+        self.error = None;
+        self.errors_only = false;
+        self.search.clear();
+        let (tx, rx) = mpsc::channel();
+        self.worker = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            for (i, path) in files.iter().enumerate() {
+                let _ = tx.send(Event::Progress(start + i, Stage::Read));
+                ctx.request_repaint();
+                let result =
+                    std::panic::catch_unwind(|| stl_mdl::preview(path)).unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("Не удалось прочитать геометрию STL."))
+                    });
+                if tx.send(Event::Loaded(start + i, result)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            let _ = tx.send(Event::Imported);
+            ctx.request_repaint();
+        });
+    }
+
+    fn export(&mut self, ctx: &Context) {
+        if self.worker.is_some() {
+            return;
+        }
+        let (indices, jobs): (Vec<_>, Vec<_>) = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| Some((i, e.job()?)))
+            .unzip();
+        if jobs.is_empty() {
+            return;
+        }
         let dir = self
             .destination
             .clone()
-            .unwrap_or_else(|| default_target(&files[0]));
-        self.files = files.clone();
-        self.results = (0..files.len()).map(|_| None).collect();
+            .unwrap_or_else(|| default_target(&jobs[0].path));
         self.addon = None;
         self.error = None;
-        self.progress = None;
-        self.selected = 0;
         self.details = false;
+        self.exporting = true;
         self.errors_only = false;
-        self.search.clear();
-        self.view.reset();
+        for i in &indices {
+            self.items[*i].changed();
+        }
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         let ctx = ctx.clone();
@@ -158,41 +278,75 @@ impl App {
                 let _ = tx.send(event);
                 ctx.request_repaint();
             };
-            let result = batch(
-                &files,
+            let result = batch_jobs(
+                &jobs,
                 &dir,
-                Settings::default(),
-                |i, s| send(Event::Progress(i, s)),
-                |i, r| send(Event::Item(i, r)),
+                |i, s| send(Event::Progress(indices[i], s)),
+                |i, r| send(Event::Item(indices[i], r)),
             );
             send(Event::End(result));
         });
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &Context) {
         while let Some(rx) = &self.worker {
             match rx.try_recv() {
-                Ok(Event::Progress(i, stage)) => self.progress = Some((i, stage)),
+                Ok(Event::Progress(i, s)) => self.progress = Some((i, s)),
+                Ok(Event::Loaded(i, result)) => {
+                    let e = &mut self.items[i];
+                    match result {
+                        Ok(p) => {
+                            e.length = longest(p.dimensions).clamp(1., 1024.);
+                            e.suggested = e.length;
+                            e.preview = Some(p);
+                        }
+                        Err(err) => e.error = Some(format!("{err:#}")),
+                    }
+                }
                 Ok(Event::Item(i, result)) => {
-                    if i == self.selected {
+                    let e = &mut self.items[i];
+                    match result {
+                        Ok((report, scene)) => {
+                            if let Some(p) = &mut e.preview {
+                                p.scene = scene;
+                                p.dimensions = report.dimensions_hu;
+                                p.mechanical = report.surface == "metal"
+                                    && e.material == Material::Auto
+                                    || p.mechanical;
+                            }
+                            e.report = Some(report);
+                        }
+                        Err(err) => e.error = Some(format!("{err:#}")),
+                    }
+                    if self.selected == i {
                         self.view.reset();
                     }
-                    self.results[i] = Some(result);
                 }
                 Ok(Event::End(result)) => {
                     match result {
                         Ok(path) => self.addon = Some(path),
-                        Err(e) => self.error = Some(format!("{e:#}")),
+                        Err(e) => {
+                            if !self.items.iter().all(|e| e.error.is_some()) {
+                                self.error = Some(format!("{e:#}"))
+                            }
+                        }
                     }
                     self.worker = None;
-                    self.progress = None;
                 }
+                Ok(Event::Imported) => self.worker = None,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(_) => {
                     self.worker = None;
-                    self.progress = None;
-                    self.error = Some("Сборка остановилась.".into());
+                    self.error = Some("Задача прервана. Можно повторить сборку.".into());
                 }
+            }
+        }
+        if self.worker.is_none() {
+            self.progress = None;
+            self.exporting = false;
+            if !self.pending.is_empty() {
+                let paths = std::mem::take(&mut self.pending);
+                self.import(ctx, paths);
             }
         }
     }
@@ -202,29 +356,31 @@ impl App {
             .frame(
                 Frame::new()
                     .fill(SIDE)
-                    .inner_margin(Margin::symmetric(20, 14)),
+                    .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     logo(ui);
                     ui.label(RichText::new("STL-MDL").size(23.).strong());
                     ui.separator();
-                    ui.colored_label(DIM, "Garry’s Mod");
+                    ui.hyperlink_to(
+                        RichText::new("Powered By Citrus").color(ACCENT),
+                        "https://t.me/citrus_code",
+                    )
+                    .on_hover_text("Telegram · @citrus_code");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(self.worker.is_none(), |ui| {
-                            if primary(ui, "+  Выбрать STL")
-                                && let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("STL", &["stl"])
-                                    .pick_files()
-                            {
-                                self.launch(ctx, paths);
-                            }
-                            if ui.button("Загрузить папку").clicked()
-                                && let Some(path) = rfd::FileDialog::new().pick_folder()
-                            {
-                                self.launch(ctx, vec![path]);
-                            }
-                        });
+                        if primary(ui, "+  Добавить STL")
+                            && let Some(paths) = rfd::FileDialog::new()
+                                .add_filter("STL", &["stl"])
+                                .pick_files()
+                        {
+                            self.import(ctx, paths);
+                        }
+                        if ui.button("Добавить папку").clicked()
+                            && let Some(path) = rfd::FileDialog::new().pick_folder()
+                        {
+                            self.import(ctx, vec![path]);
+                        }
                     });
                 });
             });
@@ -234,20 +390,31 @@ impl App {
         SidePanel::left("queue")
             .resizable(false)
             .exact_width(290.)
-            .frame(Frame::new().fill(SIDE).inner_margin(18))
+            .frame(Frame::new().fill(SIDE).inner_margin(16))
             .show(ctx, |ui| {
-                let n = self.files.len();
-                let bad = self.results.iter().flatten().filter(|x| x.is_err()).count();
-                let done = self.results.iter().flatten().count() - bad;
+                let n = self.items.len();
+                let ready = self.items.iter().filter(|e| e.preview.is_some()).count();
+                let built = self.items.iter().filter(|e| e.report.is_some()).count();
+                let bad = self.items.iter().filter(|e| e.error.is_some()).count();
+                let busy = self.worker.is_some();
                 ui.horizontal(|ui| {
-                    ui.heading(if n == 0 {
-                        "Новая сборка"
-                    } else {
-                        "Модели"
-                    });
+                    ui.heading("Модели");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if n > 0 {
-                            ui.colored_label(ACCENT, format!("{done} / {n}"));
+                        ui.colored_label(ACCENT, format!("{n}"));
+                        if n > 0
+                            && ui
+                                .add_enabled(!busy, Button::new("Очистить").small())
+                                .on_hover_text(
+                                    "Убрать все модели из списка. Файлы останутся на диске.",
+                                )
+                                .clicked()
+                        {
+                            self.items.clear();
+                            self.select(0);
+                            self.addon = None;
+                            self.error = None;
+                            self.errors_only = false;
+                            self.scope = Scope::Current;
                         }
                     });
                 });
@@ -258,17 +425,10 @@ impl App {
                             .size(21.)
                             .strong(),
                     );
-                    ui.add_space(4.);
-                    ui.colored_label(
-                        DIM,
-                        "Выберите сразу все детали. Они автоматически соберутся в один аддон.",
-                    );
-                    ui.add_space(16.);
-                    ui.separator();
                     for (i, s) in [
-                        "Чтение геометрии",
-                        "Построение коллизии",
-                        "Проверка MDL и PHY",
+                        "Добавьте модели",
+                        "Настройте размер и материал",
+                        "Соберите один аддон",
                     ]
                     .iter()
                     .enumerate()
@@ -279,30 +439,28 @@ impl App {
                         });
                     }
                 } else {
-                    let p = self
-                        .progress
-                        .map_or((done + bad) as f32, |(i, s)| i as f32 + s.fraction());
-                    ui.add(
-                        ProgressBar::new(p / n as f32)
-                            .fill(ACCENT)
-                            .desired_height(5.),
-                    );
                     if let Some((i, stage)) = self.progress {
-                        label(ui, format!("{}  ·  {}", i + 1, stage.label()));
-                    } else if self.addon.is_some() {
-                        ui.colored_label(ACCENT, "Аддон сохранён");
-                        if let Some(dir) = &self.addon {
-                            let path = dir.display().to_string();
-                            ui.add(
-                                Label::new(RichText::new(&path).size(12.).color(DIM)).truncate(),
-                            )
-                            .on_hover_text(path);
-                        }
+                        ui.add(
+                            ProgressBar::new((i as f32 + stage.fraction()) / n as f32)
+                                .fill(ACCENT)
+                                .desired_height(5.),
+                        );
+                        label(ui, format!("{} / {n}   ·   {}", i + 1, stage.label()));
+                    } else if let Some(dir) = &self.addon {
+                        ui.colored_label(ACCENT, format!("Собрано   {built} / {n}"))
+                            .on_hover_text(dir.display().to_string());
+                    } else {
+                        label(ui, "Галочки выбирают модели для материала");
+                    }
+                    if !self.pending.is_empty() {
+                        label(ui, "Новые файлы в очереди");
                     }
                     if bad > 0 {
                         ui.toggle_value(&mut self.errors_only, format!("Только ошибки  ·  {bad}"));
+                    } else {
+                        self.errors_only = false;
                     }
-                    if n > 5 {
+                    if n > 5 || !self.search.is_empty() {
                         ui.add(
                             TextEdit::singleline(&mut self.search)
                                 .hint_text("Найти модель…")
@@ -311,49 +469,79 @@ impl App {
                     }
                     ui.separator();
                     let query = self.search.to_lowercase();
-                    let height = (ui.available_height() - 170.).max(60.);
+                    let mut select = None;
+                    let mut remove = None;
                     ScrollArea::vertical()
-                        .max_height(height)
+                        .max_height((ui.available_height() - 170.).max(60.))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            for (i, file) in self.files.iter().enumerate() {
-                                let name = file.file_name().unwrap_or_default().to_string_lossy();
-                                let result = self.results[i].as_ref();
-                                if self.errors_only && !result.is_some_and(Result::is_err)
+                            for (i, e) in self.items.iter_mut().enumerate() {
+                                let name = e.path.file_name().unwrap_or_default().to_string_lossy();
+                                if self.errors_only && e.error.is_none()
                                     || !name.to_lowercase().contains(&query)
                                 {
                                     continue;
                                 }
-                                let color = match result {
-                                    Some(Ok(_)) => ACCENT,
-                                    Some(Err(_)) => BAD,
-                                    None if self.progress.is_some_and(|p| p.0 == i) => {
-                                        Color32::YELLOW
-                                    }
-                                    _ => DIM,
-                                };
-                                ui.horizontal(|ui| {
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(10., 34.), Sense::hover());
-                                    ui.painter().circle_filled(r.center(), 3.5, color);
-                                    let b = Button::selectable(self.selected == i, name.as_ref())
-                                        .right_text("")
-                                        .truncate()
-                                        .min_size(vec2(ui.available_width(), 34.));
-                                    if ui
-                                        .add(b)
-                                        .on_hover_text(file.display().to_string())
-                                        .clicked()
-                                    {
-                                        self.selected = i;
-                                        self.view.reset();
-                                    }
+                                ui.push_id(i, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut e.checked, "")
+                                            .on_hover_text("Выбрать для назначения материала");
+                                        let color = if e.error.is_some() {
+                                            BAD
+                                        } else if e.report.is_some() {
+                                            ACCENT
+                                        } else if e.preview.is_some() {
+                                            TEXT
+                                        } else {
+                                            DIM
+                                        };
+                                        let w = (ui.available_width() - 42.).max(70.);
+                                        let response = ui.add_sized(
+                                            [w, 34.],
+                                            Button::selectable(
+                                                self.selected == i,
+                                                RichText::new(name.as_ref()).color(color),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if response
+                                            .on_hover_text(format!(
+                                                "{}\n{}  ·  {:.2} HU",
+                                                e.path.display(),
+                                                e.material.label(),
+                                                e.length
+                                            ))
+                                            .clicked()
+                                        {
+                                            select = Some(i);
+                                        }
+                                        if ui
+                                            .add_enabled(!busy, Button::new("×").small())
+                                            .on_hover_text("Убрать из списка")
+                                            .clicked()
+                                        {
+                                            remove = Some(i);
+                                        }
+                                    });
                                 });
                             }
                         });
+                    if let Some(i) = select {
+                        self.select(i);
+                    }
+                    if let Some(i) = remove {
+                        self.items.remove(i);
+                        self.addon = None;
+                        let chosen = self
+                            .selected
+                            .saturating_sub(usize::from(i < self.selected))
+                            .min(self.items.len().saturating_sub(1));
+                        self.select(chosen);
+                    }
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    ui.add_enabled_ui(self.worker.is_none(), |ui| {
+                    ui.add_space(8.);
+                    ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal(|ui| {
                             if ui.button("Изменить").clicked()
                                 && let Some(p) = rfd::FileDialog::new().pick_folder()
@@ -373,44 +561,227 @@ impl App {
                         ui.add(Label::new(&dest).truncate()).on_hover_text(dest);
                         label(ui, "Папка для новых сборок");
                     });
-                    if !self.files.is_empty()
-                        && self.worker.is_none()
-                        && ui.button("Собрать заново").clicked()
-                    {
-                        self.launch(ctx, self.files.clone());
+                    if !self.items.is_empty() {
+                        ui.add_enabled_ui(!busy && ready > 0, |ui| {
+                            if primary(ui, &format!("Собрать аддон   ·   {ready}")) {
+                                self.export(ctx);
+                            }
+                        });
                     }
                     ui.separator();
                 });
             });
     }
+    fn edit(&mut self, ui: &mut Ui) {
+        let Some(entry) = self.items.get_mut(self.selected) else {
+            return;
+        };
+        if entry.preview.is_none() {
+            return;
+        }
+        let mut dirty = false;
+        ui.horizontal(|ui| {
+            ui.label("Масштаб");
+            let previous = entry.length;
+            let mut percent = previous * 100. / entry.suggested;
+            ui.spacing_mut().slider_width = (ui.available_width() - 315.).clamp(100., 310.);
+            if ui
+                .add(
+                    Slider::new(
+                        &mut percent,
+                        (100. / entry.suggested)..=(102400. / entry.suggested),
+                    )
+                    .logarithmic(true)
+                    .suffix(" %")
+                    .max_decimals(2),
+                )
+                .changed()
+            {
+                entry.length = (entry.suggested * percent / 100.).clamp(1., 1024.);
+            }
+            ui.separator();
+            ui.add(
+                DragValue::new(&mut entry.length)
+                    .range(1.0..=1024.0)
+                    .speed(0.25)
+                    .suffix(" HU")
+                    .max_decimals(3),
+            )
+            .on_hover_text("Самая длинная сторона модели в единицах Source");
+            if ui.button("Авто").clicked() {
+                entry.length = entry.suggested;
+            }
+            if entry.length != previous {
+                entry.changed();
+                dirty = true;
+            }
+        });
+        let marked = self.items.iter().filter(|e| e.checked).count();
+        if self.scope == Scope::Checked && marked == 0 {
+            self.scope = Scope::Current;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Материал");
+            ui.selectable_value(&mut self.scope, Scope::Current, "Текущая");
+            ui.add_enabled_ui(marked > 0, |ui| {
+                ui.selectable_value(
+                    &mut self.scope,
+                    Scope::Checked,
+                    format!("Отмеченные ({marked})"),
+                );
+            });
+            ui.selectable_value(&mut self.scope, Scope::All, "Все");
+            ui.separator();
+            let applies = |i: usize, checked: bool| match self.scope {
+                Scope::Current => i == self.selected,
+                Scope::Checked => checked,
+                Scope::All => true,
+            };
+            let mut values = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| applies(*i, e.checked))
+                .map(|(_, e)| e.material);
+            let first = values.next();
+            let current = first.filter(|m| values.all(|v| v == *m));
+            ComboBox::from_id_salt("material")
+                .width(134.)
+                .selected_text(current.map_or("Разные", Material::label))
+                .show_ui(ui, |ui| {
+                    for mat in Material::ALL {
+                        if ui
+                            .selectable_label(current == Some(mat), mat.label())
+                            .clicked()
+                        {
+                            for (i, e) in self.items.iter_mut().enumerate() {
+                                if applies(i, e.checked) && e.material != mat {
+                                    e.material = mat;
+                                    e.changed();
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                });
+            let mut selected = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| applies(*i, e.checked))
+                .map(|(_, e)| e.game_material.as_deref());
+            let first = selected.next().flatten();
+            let title = if selected.all(|v| v == first) {
+                first.unwrap_or("Без VMT")
+            } else {
+                "Разные VMT"
+            };
+            let mut choice = None;
+            ComboBox::from_id_salt("game_vmt")
+                .width(185.)
+                .truncate()
+                .selected_text(if title == "Без VMT" {
+                    "Материалы GMod…"
+                } else {
+                    title
+                })
+                .show_ui(ui, |ui| {
+                    ui.set_width(345.);
+                    if ui
+                        .selectable_label(first.is_none(), "Встроенный цвет")
+                        .clicked()
+                    {
+                        choice = Some(None);
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut self.filter)
+                            .hint_text("Фильтр или путь, например models/debug/debugwhite")
+                            .desired_width(f32::INFINITY),
+                    );
+                    label(ui, "В окне виден базовый цвет. VMT загрузится в игре.");
+                    let query = self.filter.trim().replace('\\', "/").to_lowercase();
+                    let query = query
+                        .trim_start_matches("materials/")
+                        .trim_end_matches(".vmt");
+                    if stl_mdl::reference::valid_material(query)
+                        && query.contains('/')
+                        && ui.button("Применить введённый путь").clicked()
+                    {
+                        choice = Some(Some(query.to_owned()));
+                    }
+                    if self.materials.is_empty() {
+                        label(ui, "Для списка материалов укажите папку GMod.");
+                    }
+                    let matches = self
+                        .materials
+                        .iter()
+                        .filter(|path| path.to_lowercase().contains(query))
+                        .collect::<Vec<_>>();
+                    ScrollArea::vertical()
+                        .id_salt("vmt_paths")
+                        .max_height(240.)
+                        .show_rows(ui, 20., matches.len(), |ui, range| {
+                            for path in &matches[range] {
+                                if ui
+                                    .add(
+                                        Button::selectable(
+                                            first == Some(path.as_str()),
+                                            path.as_str(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(path.as_str())
+                                    .clicked()
+                                {
+                                    choice = Some(Some((*path).clone()));
+                                }
+                            }
+                        });
+                    if choice.is_some() {
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text(title);
+            if let Some(value) = choice {
+                for (i, e) in self.items.iter_mut().enumerate() {
+                    if applies(i, e.checked) && e.game_material != value {
+                        e.game_material = value.clone();
+                        e.changed();
+                        dirty = true;
+                    }
+                }
+            }
+        });
+        if dirty {
+            self.addon = None;
+            self.details = false;
+        }
+    }
 
     fn content(&mut self, ui: &mut Ui) {
-        let demo = self.files.is_empty();
-        let selected = self.results.get(self.selected).and_then(Option::as_ref);
-        let name = self
-            .files
-            .get(self.selected)
-            .and_then(|f| f.file_name())
+        let demo = self.items.is_empty();
+        let entry = self.items.get(self.selected);
+        let name = entry
+            .and_then(|e| e.path.file_name())
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_else(|| "Предпросмотр".into());
         ui.horizontal(|ui| {
-            if let Some(dir) = &self.addon {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(dir) = &self.addon {
                     if primary(ui, "Открыть аддон") {
                         self.error = open(dir, false).err();
                     }
-                    if let Some(Ok((r, _))) = selected
+                    if let Some(report) = entry.and_then(|e| e.report.as_ref())
                         && ui.button("Показать MDL").clicked()
                     {
-                        self.error = open(&dir.join(&r.model), true).err();
+                        self.error = open(&dir.join(&report.model), true).err();
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(Label::new(RichText::new(&name).size(21.).strong()).truncate());
-                    });
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(RichText::new(name).size(21.).strong()).truncate());
                 });
-            } else {
-                ui.add(Label::new(RichText::new(&name).size(21.).strong()).truncate());
-            }
+            });
         });
         if let Some(error) = self.error.clone() {
             ui.horizontal_wrapped(|ui| {
@@ -420,22 +791,35 @@ impl App {
                 ui.colored_label(BAD, error);
             });
         }
-        let preview = if demo {
-            self.demo.as_ref()
+        if let Some(error) = entry.and_then(|e| e.error.as_ref()) {
+            ui.colored_label(BAD, error);
+        }
+        ui.add_enabled_ui(!self.exporting, |ui| self.edit(ui));
+        let (scene, report, rgb, dims, ratio) = if let Some(e) = self.items.get(self.selected) {
+            let Some(p) = e.preview.as_ref() else {
+                if e.error.is_none() {
+                    ui.spinner();
+                }
+                return;
+            };
+            let ratio = e.length / longest(p.dimensions);
+            let rgb = e
+                .report
+                .as_ref()
+                .map_or_else(|| e.material.color(p.mechanical), |r| r.rgb);
+            (
+                &p.scene,
+                e.report.as_ref(),
+                rgb,
+                p.dimensions.map(|d| d * ratio),
+                ratio as f32,
+            )
+        } else if let Some((r, s)) = &self.demo {
+            (s, Some(r), r.rgb, r.dimensions_hu, 1.)
         } else {
-            selected.and_then(|s| s.as_ref().ok())
-        };
-        let Some((report, scene)) = preview else {
-            ui.add_space(32.);
-            if let Some(Err(e)) = selected {
-                ui.colored_label(BAD, format!("{e:#}"));
-            } else if self.worker.is_some() {
-                ui.spinner();
-                ui.label("Идёт сборка. Готовые модели можно выбрать в списке.");
-            }
             return;
         };
-        if let Some(dir) = &self.addon {
+        if let (Some(dir), Some(report)) = (&self.addon, report) {
             ui.horizontal(|ui| {
                 label(ui, "Файлы");
                 let path: PathBuf = dir.join(&report.model).components().collect();
@@ -464,16 +848,62 @@ impl App {
             });
         }
         ui.separator();
-        self.view.toolbar(ui);
-        ui.add_space(1.);
+        self.view.toolbar(ui, report.is_some());
+        let Some(cube) = &self.reference else {
+            return;
+        };
         let available = ui.available_size();
-        ui.allocate_ui(vec2(available.x, (available.y - 82.).max(64.)), |ui| {
-            self.view.show(ui, scene, report.rgb, demo)
+        let footer = if report.is_some() { 114. } else { 76. };
+        ui.allocate_ui(vec2(available.x, (available.y - footer).max(64.)), |ui| {
+            self.view.show(ui, scene, rgb, demo, ratio, cube);
         });
+        let mut load = false;
         ui.horizontal_wrapped(|ui| {
-            let [x, y, z] = report.dimensions_hu;
-            ui.label(format!("{x:.1} × {y:.1} × {z:.1} HU"));
+            let [x, y, z] = dims;
+            ui.label(format!("{x:.2} × {y:.2} × {z:.2} HU"));
             ui.separator();
+            let kind = if self.original_cube {
+                "GMod"
+            } else {
+                "Макет"
+            };
+            ui.colored_label(
+                ACCENT,
+                format!("{kind}  0.5×0.5×0.5  ·  {:.3} HU", view::extent(cube)),
+            )
+            .on_hover_text(if self.original_cube {
+                "models/hunter/blocks/cube05x05x05.mdl"
+            } else {
+                "Условный куб. Выберите папку игры для загрузки оригинала."
+            });
+            load = ui.small_button("Папка GMod…").clicked();
+        });
+        if load && let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            match stl_mdl::reference::load(&dir) {
+                Ok(lib) => {
+                    self.materials = lib.materials;
+                    self.filter.clear();
+                    self.error = None;
+                    if let Some(scene) = lib.cube {
+                        self.reference = Some(scene);
+                        self.original_cube = true;
+                        self.view.reset();
+                    } else {
+                        self.error =
+                            Some("Материалы загружены. В этой папке куб GMod не найден.".into());
+                    }
+                }
+                Err(e) => self.error = Some(format!("{e:#}")),
+            }
+        }
+        let Some(report) = report else {
+            label(
+                ui,
+                "Предпросмотр STL   ·   Физика и разрез будут доступны после сборки",
+            );
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("{:.1} кг", report.mass_kg));
             ui.separator();
             ui.label(format!("Частей PHY  {}", report.hulls));
@@ -502,6 +932,10 @@ impl App {
             .default_width(430.)
             .show(ui.ctx(), |ui| {
                 ui.label(&report.model);
+                ui.label(format!("Материал    {}", report.surface));
+                if let Some(vmt) = &report.game_material {
+                    ui.label(format!("VMT    {vmt}"));
+                }
                 ui.label(format!(
                     "Треугольники STL / MDL    {} / {}",
                     report.input_triangles, report.render_triangles
@@ -544,7 +978,7 @@ fn open(path: &Path, select: bool) -> Result<(), String> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.poll();
+        self.poll(ctx);
         let dropped: Vec<_> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -553,12 +987,7 @@ impl eframe::App for App {
                 .collect()
         });
         if !dropped.is_empty() {
-            if self.worker.is_some() {
-                self.error =
-                    Some("Дождитесь окончания текущей сборки и повторите загрузку.".into());
-            } else {
-                self.launch(ctx, dropped);
-            }
+            self.import(ctx, dropped);
         }
         self.header(ctx);
         self.sidebar(ctx);
@@ -572,9 +1001,9 @@ impl eframe::App for App {
                 ctx.content_rect().center(),
                 Align2::CENTER_CENTER,
                 if self.worker.is_none() {
-                    "Отпустите для сборки одного аддона"
+                    "Отпустите, чтобы добавить в список"
                 } else {
-                    "Дождитесь окончания сборки"
+                    "Отпустите, чтобы добавить в очередь"
                 },
                 FontId::proportional(25.),
                 ACCENT,
@@ -603,13 +1032,18 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
         Box::new(move |cc| {
             style(&cc.egui_ctx);
             let mut app = App::default();
+            let lib = stl_mdl::reference::installed().unwrap_or_default();
+            app.materials = lib.materials;
+            let cube = lib.cube;
+            app.original_cube = cube.is_some();
+            app.reference = Some(cube.unwrap_or_else(stl_mdl::reference::fallback));
             if files.is_empty() {
                 match stl_mdl::demo() {
                     Ok(b) => app.demo = Some((b.report, b.scene)),
                     Err(e) => app.error = Some(e.to_string()),
                 }
             } else {
-                app.launch(&cc.egui_ctx, files);
+                app.import(&cc.egui_ctx, files);
             }
             Ok(Box::new(app))
         }),

@@ -14,7 +14,7 @@ pub struct Scene {
     pub hulls: Vec<PhyHull>,
 }
 
-fn word(b: &[u8], o: usize) -> Result<u32> {
+pub(crate) fn word(b: &[u8], o: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
         b.get(o..o + 4)
             .context("Неверное смещение в модели")?
@@ -98,7 +98,7 @@ fn read_phy(data: &[u8]) -> Result<Vec<PhyHull>> {
     Ok(hulls)
 }
 
-fn read_vtx(b: &[u8], count: usize) -> Result<Vec<[u32; 3]>> {
+pub(crate) fn read_vtx(b: &[u8], count: usize) -> Result<Vec<[u32; 3]>> {
     ensure!(
         word(b, 0)? == 7 && word(b, 20)? == 1 && word(b, 28)? == 1,
         "Неверная версия или структура VTX."

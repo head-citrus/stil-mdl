@@ -11,12 +11,16 @@ use serde::Serialize;
 
 type Hull = PhyHull;
 /// Application performance budget, not an engine format limit.
-pub const MAX_HULLS: usize = 768;
+pub const MAX_HULLS: usize = 3072;
+const SWEEP_BUDGET: usize = 768;
 const STANDARD_BUDGET: usize = 384;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
 pub enum Method {
     Solid,
+    Rooms,
+    Panels,
+    Adaptive,
     Planes,
     Tangents,
     Profile,
@@ -28,6 +32,9 @@ pub enum Method {
 impl Method {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Adaptive => "По плоскостям и зазорам",
+            Self::Panels => "Открытые стенки",
+            Self::Rooms => "Стены и перекрытия",
             Self::Tangents => "Плоскости полости",
             Self::Planes => "Грани и полости",
             Self::Solid => "Выпуклая форма",
@@ -133,7 +140,7 @@ pub fn verify_hull(h: &Hull) -> Result<()> {
 /// Check the actual precision of the IVP point pool before accepting a
 /// partition. A valid hull can acquire an inward sliver when scaled to HU
 /// or quantized to metres. Rebuild only that piece, using its own supports.
-fn prepare(hulls: &mut [Hull], probes: &[Probe], scale: f64) -> Result<()> {
+pub(crate) fn prepare(hulls: &mut [Hull], probes: &[Probe], scale: f64) -> Result<()> {
     fn rounded(h: &Hull) -> Hull {
         let mut out = h.clone();
         let k = mdlc::phy::SOURCE_TO_IVP;
@@ -196,7 +203,7 @@ pub(crate) fn select(
         tests = col.probes.clone();
         col.probes.extend(gaps.samples(col.tolerance));
         match col.method {
-            Method::Profile | Method::Layers | Method::Planes => {
+            Method::Profile | Method::Layers | Method::Planes | Method::Rooms => {
                 col.probes
                     .extend(gaps.walls((col.tolerance * 2.).max(0.012)));
             }
@@ -209,6 +216,22 @@ pub(crate) fn select(
     let Err(first) = first else { return first };
     tests.extend(gaps.samples(0.));
     let mut last = first;
+    if closed && !tests.is_empty() && mesh.faces.len() <= 150_000 {
+        let fit = crate::solid::fit(mesh, &tests, scale).and_then(|mut hulls| {
+            prepare(&mut hulls, &tests, scale)?;
+            Ok(hulls)
+        });
+        if let Ok(hulls) = fit {
+            return Ok(Collision {
+                hulls,
+                method: Method::Adaptive,
+                gear,
+                probes: tests,
+                layers: 0,
+                tolerance: 0.,
+            });
+        }
+    }
     for depth in [7, 8, 6, 9] {
         let fit = crate::surface::fit(mesh, closed, &tests, depth).and_then(|mut hulls| {
             prepare(&mut hulls, &tests, scale)?;
@@ -396,13 +419,20 @@ fn decompose(mesh: &Mesh, limit: usize, closed: bool) -> Result<(Vec<Hull>, bool
 }
 
 pub fn build(input: &mut Input) -> Result<Collision> {
+    let closed = input.topology.boundary == 0 && input.topology.non_manifold == 0;
+    if closed && let Some(col) = crate::profile::rooms::build(&input.mesh) {
+        return Ok(col);
+    }
+    if !closed && let Some(col) = crate::profile::rooms::panels(&input.mesh) {
+        return Ok(col);
+    }
     if let Some(profile) = Profile::detect(&input.mesh) {
         match profile.build(
             &mut input.mesh,
             if profile.straight {
                 STANDARD_BUDGET
             } else {
-                MAX_HULLS
+                SWEEP_BUDGET
             },
         ) {
             Ok(Cut {
@@ -437,7 +467,6 @@ pub fn build(input: &mut Input) -> Result<Collision> {
             Err(_) => {}
         }
     }
-    let closed = input.topology.boundary == 0 && input.topology.non_manifold == 0;
     if closed && !convex(&input.mesh) {
         if let Ok(hulls) = crate::solid::partition(&input.mesh, MAX_HULLS) {
             return Ok(Collision {

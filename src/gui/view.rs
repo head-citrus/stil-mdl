@@ -23,6 +23,9 @@ struct Camera {
     mode: Mode,
     axis: usize,
     level: f32,
+    pixels_per_hu: f32,
+    ratio: f32,
+    rgb: [u8; 3],
 }
 impl Default for Camera {
     fn default() -> Self {
@@ -34,6 +37,9 @@ impl Default for Camera {
             mode: Mode::Model,
             axis: 2,
             level: 0.5,
+            pixels_per_hu: 0.,
+            ratio: 1.,
+            rgb: [0; 3],
         }
     }
 }
@@ -48,7 +54,10 @@ impl View {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
-    pub fn toolbar(&mut self, ui: &mut Ui) {
+    pub fn toolbar(&mut self, ui: &mut Ui, compiled: bool) {
+        if !compiled {
+            self.cam.mode = Mode::Model;
+        }
         ui.horizontal(|ui| {
             for (mode, label) in [
                 (Mode::Model, "Модель"),
@@ -56,12 +65,15 @@ impl View {
                 (Mode::Compare, "Наложение"),
                 (Mode::Cut, "Разрез"),
             ] {
+                if !compiled && mode != Mode::Model {
+                    continue;
+                }
                 if ui.selectable_label(self.cam.mode == mode, label).clicked() {
                     self.cam.mode = mode;
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Сбросить вид").clicked() {
+                if ui.button("Вписать").clicked() {
                     self.cam = Camera {
                         mode: self.cam.mode,
                         ..Default::default()
@@ -71,7 +83,7 @@ impl View {
                     self.cam.zoom = (self.cam.zoom * 1.25).min(16.);
                 }
                 if ui.button("−").clicked() {
-                    self.cam.zoom = (self.cam.zoom / 1.25).max(0.25);
+                    self.cam.zoom = (self.cam.zoom / 1.25).max(0.015);
                 }
             });
         });
@@ -89,7 +101,15 @@ impl View {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, scene: &Scene, rgb: [u8; 3], demo: bool) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        scene: &Scene,
+        rgb: [u8; 3],
+        demo: bool,
+        ratio: f32,
+        cube: &Scene,
+    ) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if rect.width() < 2. || rect.height() < 2. {
             return;
@@ -111,11 +131,22 @@ impl View {
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             let old = self.cam.zoom;
-            self.cam.zoom = (old * (scroll * 0.0025).exp()).clamp(0.25, 16.);
+            self.cam.zoom = (old * (scroll * 0.0025).exp()).clamp(0.015, 16.);
             if let Some(pos) = response.hover_pos() {
                 self.cam.pan += (pos - rect.center() - self.cam.pan) * (1. - self.cam.zoom / old);
             }
         }
+        // Fit once on selection or explicit reset. A slider move changes
+        // only model coordinates, never the number of pixels per HU.
+        if self.cam.pixels_per_hu == 0. {
+            let frame_hu = extent(scene) * ratio;
+            let reference = extent(cube) * 1.65;
+            self.cam.pixels_per_hu = (rect.width() * 0.91 / (frame_hu * 1.35 + reference))
+                .min(rect.height() * 0.77 / (frame_hu * 1.12).max(reference));
+        }
+        let resizing = self.cam.ratio != ratio;
+        self.cam.ratio = ratio;
+        self.cam.rgb = rgb;
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 10, Color32::from_rgb(15, 21, 30));
         for y in 0..(rect.height() / 26.) as i32 {
@@ -127,7 +158,7 @@ impl View {
                 );
             }
         }
-        let factor = (if response.dragged() {
+        let factor = (if response.dragged() || resizing {
             0.85_f32
         } else {
             1.6_f32
@@ -142,7 +173,10 @@ impl View {
             .as_ref()
             .is_none_or(|(c, s, _)| *c != self.cam || *s != size)
         {
-            let buffer = draw(scene, self.cam, rgb, size, factor);
+            let buffer = draw(scene, self.cam, cube, size, factor);
+            if resizing {
+                ui.ctx().request_repaint();
+            }
             self.cache = Some((
                 self.cam,
                 size,
@@ -306,7 +340,18 @@ impl Surface {
     }
 }
 
-fn draw(scene: &Scene, c: Camera, rgb: [u8; 3], size: [usize; 2], factor: f32) -> ColorImage {
+pub fn extent(scene: &Scene) -> f32 {
+    let (a, b) = scene
+        .positions
+        .iter()
+        .fold((V::INFINITY, V::NEG_INFINITY), |(a, b), &p| {
+            (a.min(p), b.max(p))
+        });
+    (b - a).max_element()
+}
+
+fn draw(scene: &Scene, c: Camera, cube: &Scene, size: [usize; 2], factor: f32) -> ColorImage {
+    let rgb = c.rgb;
     let [w, h] = size;
     let (lo, hi) = scene
         .positions
@@ -320,11 +365,14 @@ fn draw(scene: &Scene, c: Camera, rgb: [u8; 3], size: [usize; 2], factor: f32) -
     if cut {
         origin[c.axis] = lo.lerp(hi, c.level)[c.axis];
     }
-    let scale = c.zoom * 0.78 * (w.min(h) as f32) / (hi - lo).max_element();
+    let reference = if cut { 0. } else { extent(cube) * 1.65 };
+    let per_hu = c.pixels_per_hu * factor;
+    let reserve = per_hu * reference;
+    let scale = c.zoom * per_hu * c.ratio;
     let project = |p: V| {
         (rot * (p - origin)) * V::new(scale, -scale, scale)
             + V::new(
-                w as f32 / 2. + c.pan.x * factor,
+                (w as f32 - reserve) / 2. + c.pan.x * factor,
                 h as f32 / 2. + c.pan.y * factor,
                 0.,
             )
@@ -399,6 +447,34 @@ fn draw(scene: &Scene, c: Camera, rgb: [u8; 3], size: [usize; 2], factor: f32) -
                     model.pixels[i] = model.pixels[i].gamma_multiply(0.76);
                 }
             }
+        }
+    }
+    if !cut {
+        // Separate strip and depth buffer keep the reference visible
+        // when the user scales or pans the selected model past the edge.
+        let width = (reserve + 0.05 * w as f32).ceil().clamp(1., w as f32) as usize;
+        let mut tile = Surface::new([width, h]);
+        let center = V::new(width as f32 * 0.5, h as f32 * 0.5, 0.);
+        let rot = rotation(Camera::default());
+        let points: Vec<_> = cube
+            .positions
+            .iter()
+            .map(|&p| center + rot * p * V::new(1., -1., 1.) * per_hu * c.zoom)
+            .collect();
+        for f in &cube.triangles {
+            tile.triangle(
+                f.map(|i| points[i as usize]),
+                f.map(|i| rot * cube.normals[i as usize]),
+                V::new(69., 201., 173.),
+                1,
+            );
+        }
+        for (dst, src) in model
+            .pixels
+            .chunks_exact_mut(w)
+            .zip(tile.pixels.chunks_exact(width))
+        {
+            dst[w - width..].copy_from_slice(src);
         }
     }
     ColorImage::new(size, model.pixels)

@@ -52,3 +52,74 @@ fn hundred_files_one_addon_and_isolated_failure() {
     assert!(repeat().is_err());
     assert_eq!(fs::read_to_string(pack.join("addon.json")).unwrap(), "user");
 }
+
+#[test]
+fn preview_then_export_with_independent_settings_and_source_guard() {
+    use stl_mdl::{
+        Material, Size,
+        output::{Job, batch_jobs},
+        preview,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gear.stl");
+    fs::write(&path, include_bytes!("../examples/gear_16.stl")).unwrap();
+    let before = preview(&path).unwrap();
+    assert!(before.scene.hulls.is_empty());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let job = |length, material, game_material: Option<&str>| Job {
+        path: path.clone(),
+        preview_crc: Some(before.crc),
+        settings: Settings {
+            size: Size::Longest(length),
+            material,
+            ..Default::default()
+        },
+        game_material: game_material.map(String::from),
+    };
+    let mut jobs = vec![
+        job(36., Material::Wood, None),
+        job(72., Material::Metal, None),
+        job(72., Material::Metal, Some("models/debug/debugwhite")),
+        job(72., Material::Metal, Some("../danger")),
+        job(25., Material::Plastic, None),
+    ];
+    jobs[4].preview_crc = Some(!before.crc);
+    let mut results = vec![];
+    let pack = batch_jobs(&jobs, dir.path(), |_, _| {}, |_, r| results.push(r)).unwrap();
+    assert!(results[3].is_err() && results[4].is_err());
+    let ok = |i: usize| results[i].as_ref().unwrap();
+    assert_eq!(ok(0).0.surface, "wood");
+    assert_eq!(ok(1).0.surface, "metal");
+    assert_ne!(ok(1).0.model, ok(2).0.model);
+    assert_eq!(
+        fs::read_dir(pack.join("models/stl_mdl")).unwrap().count(),
+        12
+    );
+    for i in 0..3 {
+        let (report, scene) = ok(i);
+        let vmt = fs::read_to_string(
+            pack.join("materials")
+                .join(&report.model)
+                .with_extension("vmt"),
+        )
+        .unwrap();
+        assert!(vmt.contains(["wood", "metal", "materials/models/debug/debugwhite.vmt"][i]));
+        let span = |pts: Vec<glam::Vec3>| {
+            let (lo, hi) = stl_mdl::mesh::bounds(pts.iter().map(|p| p.as_dvec3()));
+            (hi - lo).max_element()
+        };
+        let expected = if i == 0 { 36. } else { 72. };
+        assert!((span(scene.positions.clone()) - expected).abs() < 0.001);
+        assert!(
+            (span(
+                scene
+                    .hulls
+                    .iter()
+                    .flat_map(|h| h.vertices.iter().copied().map(glam::Vec3::from_array))
+                    .collect()
+            ) - expected)
+                .abs()
+                < 0.05
+        );
+    }
+}

@@ -450,3 +450,6 @@ pub fn subtract_convex(input: &crate::mesh::Input, limit: usize) -> Result<Vec<P
     );
     Ok(hulls)
 }
+
+mod adaptive;
+pub(crate) use adaptive::fit;

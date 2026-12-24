@@ -11,6 +11,7 @@ use glam::{DMat3, DVec2 as P, DVec3 as V};
 use mdlc::phy::PhyHull;
 use std::collections::{BTreeMap, HashMap};
 
+pub(crate) mod rooms;
 mod sweep;
 
 struct Layer {
@@ -246,7 +247,15 @@ impl Profile {
         self.layers.iter().any(|l| l.gear.is_some())
     }
 
-    fn reference_gear(&self) -> Option<&Gear> {
+    pub(crate) fn align_gear(&self, mesh: &mut Mesh) {
+        if let Some(g) = self.reference_gear() {
+            for p in &mut mesh.points {
+                *p = self.basis.transpose() * *p - g.center.extend(0.);
+            }
+        }
+    }
+
+    pub(crate) fn reference_gear(&self) -> Option<&Gear> {
         self.layers
             .iter()
             .filter(|l| l.gear.is_some())
@@ -347,11 +356,7 @@ impl Profile {
                 }));
             }
         }
-        if gear.is_some() {
-            for p in &mut mesh.points {
-                *p = to_model(self.basis.transpose() * *p);
-            }
-        }
+        self.align_gear(mesh);
         Ok(Cut {
             hulls,
             gear,

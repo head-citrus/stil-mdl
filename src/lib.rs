@@ -7,6 +7,7 @@ pub mod physics;
 mod polygon;
 mod profile;
 pub mod readback;
+pub mod reference;
 mod repair;
 mod solid;
 pub mod source;
@@ -40,6 +41,18 @@ pub enum Material {
     Rubber,
 }
 impl Material {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Metal,
+        Self::Plastic,
+        Self::Wood,
+        Self::Rubber,
+    ];
+
+    pub fn color(self, mechanical: bool) -> [u8; 3] {
+        self.props(mechanical).1
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Авто",
@@ -78,6 +91,7 @@ pub struct Report {
     pub method: Method,
     pub dimensions_hu: [f64; 3],
     pub hu_per_stl_unit: f64,
+    pub game_material: Option<String>,
     pub surface: &'static str,
     pub mass_kg: f32,
     pub rgb: [u8; 3],
@@ -91,6 +105,7 @@ pub struct Report {
     pub chord_tolerance_hu: f64,
     pub volume_difference_percent: Option<f64>,
     pub teeth: Option<usize>,
+    pub internal_gear: bool,
     pub bore_radius_hu: Option<f64>,
     pub pitch_radius_estimate_hu: Option<f64>,
     pub verified_probes: usize,
@@ -129,10 +144,24 @@ impl Stage {
 }
 
 pub fn convert(path: &Path, settings: Settings, progress: impl Fn(Stage)) -> Result<Bundle> {
+    convert_checked(path, settings, None, None, progress)
+}
+
+fn convert_checked(
+    path: &Path,
+    settings: Settings,
+    expected: Option<u32>,
+    game_material: Option<&str>,
+    progress: impl Fn(Stage),
+) -> Result<Bundle> {
     progress(Stage::Read);
     let (input, crc) = stl::load(path)?;
+    ensure!(
+        expected.is_none_or(|value| value == crc),
+        "STL изменён после просмотра. Удалите его из списка и добавьте заново."
+    );
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("prop");
-    build(input, crc, name, settings, progress)
+    build(input, crc, name, settings, game_material, progress)
 }
 
 pub fn demo() -> Result<Bundle> {
@@ -142,8 +171,74 @@ pub fn demo() -> Result<Bundle> {
         crc32fast::hash(bytes),
         "gear_16",
         Settings::default(),
+        None,
         |_| {},
     )
+}
+
+fn automatic_scale(size: glam::DVec3, gear: Option<&gear::Gear>, gap: Option<f64>) -> f64 {
+    let longest = size.max_element();
+
+    if let Some(g) = gear {
+        // Standard spur gears have da = m * (z + 2). A shared game
+        // module keeps the pitch of mating gears equal across files.
+        (3. * (g.teeth + 2) as f64 / (2. * g.outer)).min(192. / longest)
+    } else {
+        (48. / longest)
+            .max(1.6 / size.min_element())
+            .max(gap.map_or(0., |w| 1.6 / w))
+            .min(144. / longest)
+    }
+}
+
+/// Lightweight input preview. Keep the original file for the full compiler
+/// and never require a valid PHY just to inspect, resize or remove an STL.
+pub struct Preview {
+    pub scene: readback::Scene,
+    pub dimensions: [f64; 3],
+    pub mechanical: bool,
+    pub crc: u32,
+}
+
+pub fn preview(path: &Path) -> Result<Preview> {
+    let (mut input, crc) = stl::load(path)?;
+    let profile = profile::Profile::detect(&input.mesh);
+    if let Some(p) = &profile {
+        p.align_gear(&mut input.mesh);
+    }
+    let gear = profile.as_ref().and_then(profile::Profile::reference_gear);
+    let mesh = &input.mesh;
+    let gap = if gear.is_none() && input.topology.boundary == 0 && input.topology.non_manifold == 0
+    {
+        clearance::Clearances::from_mesh(mesh)
+            .ok()
+            .and_then(|g| g.typical_narrow_width())
+    } else {
+        None
+    };
+    let scale = automatic_scale(mesh.size(), gear, gap);
+    let dimensions = (mesh.size() * scale).to_array();
+    let reduced = physics::reduce_mesh(mesh, 50000, 0.015);
+    let mut scene = readback::Scene {
+        positions: vec![],
+        normals: vec![],
+        triangles: vec![],
+        hulls: vec![],
+    };
+    for (&f, ns) in reduced.faces.iter().zip(source::normals(&reduced)) {
+        let start = scene.positions.len() as u32;
+        scene
+            .positions
+            .extend(reduced.tri(f).map(|p| (p * scale).as_vec3()));
+        scene.normals.extend(ns.map(|n| n.as_vec3()));
+        scene.triangles.push([start, start + 1, start + 2]);
+    }
+    Ok(Preview {
+        scene,
+        dimensions,
+        mechanical: profile.is_some(),
+        crc,
+    })
 }
 
 fn build(
@@ -151,6 +246,7 @@ fn build(
     hash: u32,
     name: &str,
     settings: Settings,
+    game_material: Option<&str>,
     progress: impl Fn(Stage),
 ) -> Result<Bundle> {
     progress(Stage::Analyze);
@@ -176,18 +272,7 @@ fn build(
     let size = input.mesh.size();
     let longest = size.max_element();
     let factor = match settings.size {
-        Size::Auto => {
-            if let Some(g) = gear {
-                // Standard spur gears have da = m * (z + 2). A shared game
-                // module keeps the pitch of mating gears equal across files.
-                (3. * (g.teeth + 2) as f64).min(192.) / (2. * g.outer)
-            } else {
-                (48. / longest)
-                    .max(1.6 / size.min_element())
-                    .max(gap.map_or(0., |w| 1.6 / w))
-                    .min(144. / longest)
-            }
-        }
+        Size::Auto => automatic_scale(size, gear, gap),
         Size::Longest(hu) => hu / longest,
         Size::Factor(n) => n * input.source_span / 100.,
     };
@@ -214,11 +299,14 @@ fn build(
     }
     if matches!(
         col.method,
-        Method::Vhacd | Method::Swept | Method::Tangents | Method::Surface
+        Method::Vhacd | Method::Swept | Method::Tangents | Method::Surface | Method::Adaptive
     ) {
         warnings.push(
             "Приближённая коллизия. Проверьте мелкие вырезы и зазоры в режиме «Коллизия».".into(),
         );
+    }
+    if col.method == Method::Panels {
+        warnings.push("У открытых поверхностей нет объёма. Для физики им добавлена небольшая толщина с обеих сторон.".into());
     }
     if col.hulls.len() > 80 {
         warnings
@@ -248,9 +336,11 @@ fn build(
         warnings
             .push("Объём коллизии отличается от исходного больше чем на 5%. Сверьте форму.".into());
     }
-    let (surface, rgb, density) = settings
-        .material
-        .props(col.gear.is_some() || col.layers > 0 || col.method == Method::Planes);
+    let (surface, rgb, density) = settings.material.props(
+        col.gear.is_some()
+            || col.layers > 0
+            || matches!(col.method, Method::Planes | Method::Adaptive),
+    );
     // A gameplay prior, not an engineering weight estimate. STL carries
     // neither density nor units. Cap auto-mass for usable Sandbox props.
     let auto = (6. * density * (v / 1000.).powf(0.7)).clamp(1., 250.);
@@ -261,7 +351,16 @@ fn build(
         (1.0..=5000.0).contains(&mass),
         "Укажите массу от 1 до 5000 кг."
     );
-    let id = model_id(name, hash, surface, factor, mass);
+    let material_key = if let Some(path) = game_material {
+        ensure!(
+            reference::valid_material(path),
+            "Недопустимый путь материала GMod."
+        );
+        format!("{surface}/{path}")
+    } else {
+        surface.to_string()
+    };
+    let id = model_id(name, hash, &material_key, factor, mass);
     progress(Stage::Compile);
     let files = source::compile(&id, &input.mesh, &col, surface, mass)?;
     let render_triangles = files.scene.triangles.len();
@@ -271,6 +370,7 @@ fn build(
         dimensions_hu: (size * factor).to_array(),
         hu_per_stl_unit: factor * 100. / input.source_span,
         surface,
+        game_material: game_material.map(str::to_owned),
         mass_kg: mass,
         rgb,
         input_triangles: input.source_tris,
@@ -283,6 +383,7 @@ fn build(
         chord_tolerance_hu: col.tolerance * factor,
         volume_difference_percent: difference,
         teeth: col.gear.as_ref().map(|g| g.teeth),
+        internal_gear: col.gear.as_ref().is_some_and(|g| g.internal),
         bore_radius_hu: col
             .gear
             .as_ref()

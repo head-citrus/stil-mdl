@@ -93,7 +93,13 @@ impl Bundle {
         }
         assets.push((
             format!("materials/models/stl_mdl/{id}.vmt"),
-            source::material(&id, report.surface),
+            match &report.game_material {
+                Some(path) => {
+                    format!("\"Patch\"\n{{\n    \"include\" \"materials/{path}.vmt\"\n}}\n")
+                        .into_bytes()
+                }
+                None => source::material(&id, report.surface),
+            },
         ));
         assets.push((
             format!("materials/models/stl_mdl/{id}.vtf"),
@@ -201,12 +207,45 @@ pub fn batch(
     parent: &Path,
     settings: crate::Settings,
     progress: impl Fn(usize, crate::Stage),
+    completed: impl FnMut(usize, Result<(Report, Scene)>),
+) -> Result<PathBuf> {
+    let jobs: Vec<_> = files
+        .iter()
+        .map(|path| Job {
+            path: path.clone(),
+            settings,
+            preview_crc: None,
+            game_material: None,
+        })
+        .collect();
+    batch_jobs(&jobs, parent, progress, completed)
+}
+
+pub struct Job {
+    pub path: PathBuf,
+    pub settings: crate::Settings,
+    pub preview_crc: Option<u32>,
+    pub game_material: Option<String>,
+}
+
+/// Keep the order and settings of the editor snapshot. A file replaced
+/// on disk since import must not silently export a different model.
+pub fn batch_jobs(
+    jobs: &[Job],
+    parent: &Path,
+    progress: impl Fn(usize, crate::Stage),
     mut completed: impl FnMut(usize, Result<(Report, Scene)>),
 ) -> Result<PathBuf> {
     let mut pack = Pack::new(parent)?;
-    for (i, file) in files.iter().enumerate() {
+    for (i, job) in jobs.iter().enumerate() {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::convert(file, settings, |stage| progress(i, stage))
+            crate::convert_checked(
+                &job.path,
+                job.settings,
+                job.preview_crc,
+                job.game_material.as_deref(),
+                |stage| progress(i, stage),
+            )
         }))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка обработки геометрии STL.")));
         match result {

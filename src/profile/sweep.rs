@@ -23,11 +23,15 @@ struct Section {
 fn measure(mesh: &Mesh, z: f64, sample: f64, previous: Option<&Section>) -> Result<Section> {
     let loops = slice(&mesh.points, mesh, sample).context("Разрыв контура венца.")?;
     let gear = gear::detect(&loops, sample).context("Не удалось проследить зубья до торца.")?;
-    let ring = &loops[0];
-    let root = edges(ring)
-        .map(|(a, b)| segment_dist2(gear.center, a, b))
-        .fold(f64::INFINITY, f64::min)
-        .sqrt();
+    let ring = &loops[usize::from(gear.internal)];
+    let root = if gear.internal {
+        gear.outer
+    } else {
+        edges(ring)
+            .map(|(a, b)| segment_dist2(gear.center, a, b))
+            .fold(f64::INFINITY, f64::min)
+            .sqrt()
+    };
     // The middle probe of each solid angular interval marks one tooth.
     let mut axes: Vec<P> = gear.probes[..6 * gear.teeth]
         .chunks_exact(3)
@@ -50,7 +54,10 @@ fn measure(mesh: &Mesh, z: f64, sample: f64, previous: Option<&Section>) -> Resu
         axes.rotate_left(offset);
     }
     let mut teeth = vec![vec![]; gear.teeth];
-    let threshold = root + gear.depth * 0.025;
+    // Positive distance from the root always points towards the tip.
+    let sign = if gear.internal { -1. } else { 1. };
+    let threshold = root + sign * gear.depth * 0.025;
+    let on_tooth = |r: f64| sign * (r - threshold) >= 0.;
     for (a, b) in edges(ring) {
         let (ra, rb) = (a.distance(gear.center), b.distance(gear.center));
         let add = |p: P, teeth: &mut Vec<Loop>| {
@@ -63,13 +70,13 @@ fn measure(mesh: &Mesh, z: f64, sample: f64, previous: Option<&Section>) -> Resu
                 .0;
             teeth[index].push(p);
         };
-        if ra >= threshold {
+        if on_tooth(ra) {
             add(a, &mut teeth);
         }
-        if (ra >= threshold) != (rb >= threshold) {
+        if on_tooth(ra) != on_tooth(rb) {
             let foot = a.lerp(b, (threshold - ra) / (rb - ra));
             add(
-                gear.center + (foot - gear.center).normalize() * (root - 0.045),
+                gear.center + (foot - gear.center).normalize() * (root - sign * 0.045),
                 &mut teeth,
             );
         }
@@ -112,14 +119,38 @@ fn bands(rows: &[Section], budget: usize) -> Vec<usize> {
     cuts
 }
 
-fn loft(a: &Section, b: &Section, index: usize) -> Result<PhyHull> {
+// An inward tooth has concave flanks. Lofting it as a single hull
+// bridges the recess beside the tip. Split on a chord in tooth-local
+// coordinates so the two pieces meet even as the ring twists.
+fn flank(s: &Section, index: usize, root: bool) -> Loop {
+    let tooth = &s.teeth[index];
+    if !s.gear.internal {
+        return tooth.clone();
+    }
+    let dir = s.axes[index].normalize();
+    let chord = s.root - s.gear.depth * 0.63;
+    let dist = |p: P| (p - s.gear.center).dot(dir) - chord;
+    let mut out = vec![];
+    for (a, b) in edges(tooth) {
+        let (da, db) = (dist(a), dist(b));
+        if (da >= 0.) == root {
+            out.push(a);
+        }
+        if (da >= 0.) != (db >= 0.) {
+            out.push(a.lerp(b, da / (da - db)));
+        }
+    }
+    out
+}
+
+fn loft(a: &Section, b: &Section, index: usize, root: bool) -> Result<PhyHull> {
     // At band ends use measured flank points, including tips and fillets.
     // Retry with progressively coarser chords for near-collinear STL edges.
     for tol in [0.003, 0.012, 0.025, 0.05, 0.1] {
         let points: Vec<_> = [a, b]
             .into_iter()
             .flat_map(|s| {
-                polygon::simplify(&s.teeth[index], tol)
+                polygon::simplify(&flank(s, index, root), tol)
                     .into_iter()
                     .map(move |p| p.extend(s.z).as_vec3().to_array())
             })
@@ -194,7 +225,10 @@ pub(super) fn build(mesh: &Mesh, layers: &[Layer], shift: V, limit: usize) -> Re
                 let eps = ((l.hi - l.lo) * 0.00005).max(0.0001);
                 let sample = if k == STEPS { z - eps } else { z + eps };
                 let row = measure(mesh, z, sample, rows.last())?;
-                ensure!(row.gear.teeth == g.teeth, "Не совпали контуры зубьев.");
+                ensure!(
+                    row.gear.teeth == g.teeth && row.gear.internal == g.internal,
+                    "Не совпали контуры зубьев."
+                );
                 probes.extend_from_slice(&row.gear.probes);
                 rows.push(row);
             }
@@ -210,7 +244,9 @@ pub(super) fn build(mesh: &Mesh, layers: &[Layer], shift: V, limit: usize) -> Re
                 }),
                 "Нелинейное основание венца."
             );
-            if let Ok(parts) = sectors(&loops, &rows) {
+            if !g.internal
+                && let Ok(parts) = sectors(&loops, &rows)
+            {
                 hulls.extend(parts);
                 rims.push(rows);
                 continue;
@@ -219,8 +255,14 @@ pub(super) fn build(mesh: &Mesh, layers: &[Layer], shift: V, limit: usize) -> Re
                 (top - bottom).abs() < 0.12,
                 "Коническое основание со сложным каналом."
             );
-            let radius = rows.iter().map(|s| s.root).fold(f64::INFINITY, f64::min);
-            loops[0] = (0..160)
+            // Preserve the outside wall of a ring gear. The stationary
+            // annulus ends at the roots and only the teeth twist.
+            let radius = if g.internal {
+                rows.iter().map(|s| s.root).fold(0., f64::max)
+            } else {
+                rows.iter().map(|s| s.root).fold(f64::INFINITY, f64::min)
+            };
+            loops[usize::from(g.internal)] = (0..160)
                 .map(|i| reference.gear.center + P::from_angle(TAU * i as f64 / 160.) * radius)
                 .collect();
             rims.push(rows);
@@ -231,7 +273,10 @@ pub(super) fn build(mesh: &Mesh, layers: &[Layer], shift: V, limit: usize) -> Re
             hulls.push(prism(&p, l.lo, l.hi, &|p| p));
         }
     }
-    let total: usize = rims.iter().map(|r| r[0].gear.teeth).sum();
+    let total: usize = rims
+        .iter()
+        .map(|r| r[0].gear.teeth * (1 + usize::from(r[0].gear.internal)))
+        .sum();
     let budget = limit.saturating_sub(hulls.len()) / total.max(1);
     ensure!(budget >= 2, "Слишком много деталей венца для VPhysics.");
     for rows in rims {
@@ -239,7 +284,10 @@ pub(super) fn build(mesh: &Mesh, layers: &[Layer], shift: V, limit: usize) -> Re
         for pair in cuts.windows(2) {
             let (a, b) = (&rows[pair[0]], &rows[pair[1]]);
             for tooth in 0..a.gear.teeth {
-                hulls.push(loft(a, b, tooth)?);
+                hulls.push(loft(a, b, tooth, false)?);
+                if a.gear.internal {
+                    hulls.push(loft(a, b, tooth, true)?);
+                }
             }
             count += 1;
         }

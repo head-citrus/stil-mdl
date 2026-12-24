@@ -37,7 +37,7 @@ struct Corner {
 
 /// Angle-weighted smoothing, with a hard crease for the rim and cap edges.
 /// Angle weighting makes the result independent of the cap triangulation.
-fn normals(mesh: &Mesh) -> Vec<[V; 3]> {
+pub(crate) fn normals(mesh: &Mesh) -> Vec<[V; 3]> {
     let mut inc: Vec<Vec<Corner>> = (0..mesh.points.len()).map(|_| Vec::new()).collect();
     let mut out = vec![[V::ZERO; 3]; mesh.faces.len()];
     for (i, &f) in mesh.faces.iter().enumerate() {

@@ -14,6 +14,7 @@ pub struct Probe {
 pub struct Gear {
     pub center: P,
     pub teeth: usize,
+    pub internal: bool,
     pub outer: f64,
     pub depth: f64,
     pub bore_radius: Option<f64>,
@@ -29,7 +30,15 @@ fn angle(p: P) -> f64 {
 /// valley per pitch. Use the area centroid of just that boundary. An odd
 /// number of teeth, spokes and an off-centre keyway do not bias the axis.
 pub fn detect(loops: &[Loop], z: f64) -> Option<Gear> {
-    let outer = loops.first()?;
+    detect_ring(loops, z, false).or_else(|| {
+        // On a ring gear the periodic boundary encloses air. Only accept
+        // a nested ring, never a second disconnected solid.
+        (loops.len() == 2 && inside(&loops[0], loops[1][0])).then(|| detect_ring(loops, z, true))?
+    })
+}
+
+fn detect_ring(loops: &[Loop], z: f64, internal: bool) -> Option<Gear> {
+    let outer = loops.get(usize::from(internal))?;
     if outer.len() < 10 {
         return None;
     }
@@ -79,7 +88,7 @@ pub fn detect(loops: &[Loop], z: f64) -> Option<Gear> {
         }
         min_width = min_width.min(width * radius);
         let sample = |part: f64| center + P::from_angle(a + width * part) * radius;
-        let solid = inside(outer, sample(0.5));
+        let solid = inside(outer, sample(0.5)) != internal;
         if prev == Some(solid) {
             return None;
         }
@@ -88,7 +97,8 @@ pub fn detect(loops: &[Loop], z: f64) -> Option<Gear> {
         // per pitch would allow an arbitrarily narrow tooth to pass.
         for f in [0.24, 0.5, 0.76] {
             let pt = sample(f);
-            if inside(outer, pt) != solid || loops.iter().skip(1).any(|l| inside(l, pt)) {
+            let in_stock = inside(&loops[0], pt) && !loops.iter().skip(1).any(|l| inside(l, pt));
+            if in_stock != solid {
                 return None;
             }
             probes.push(Probe {
@@ -119,6 +129,7 @@ pub fn detect(loops: &[Loop], z: f64) -> Option<Gear> {
     Some(Gear {
         center,
         teeth,
+        internal,
         outer: high,
         depth: high - low,
         bore_radius,
