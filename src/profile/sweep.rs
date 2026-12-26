@@ -290,7 +290,10 @@ pub(super) fn build(mesh: &Mesh, layers: &[Layer], shift: V, limit: usize) -> Re
     for (cap, tol) in [
         (budget, 0.003),
         (budget, 0.025),
-        (budget, 0.1),
+        (16, 0.025),
+        (14, 0.035),
+        (12, 0.05),
+        (10, 0.05),
         (8, 0.05),
         (6, 0.1),
         (4, 0.1),

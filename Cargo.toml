@@ -1,6 +1,6 @@
 [package]
 name = "stl-mdl"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "STL to Garry's Mod prop converter with automatic compound VPhysics collision"
