@@ -30,11 +30,11 @@ fn style(ctx: &Context) {
     v.extreme_bg_color = BASE;
     v.override_text_color = Some(TEXT);
     v.selection.bg_fill = TINT;
-    v.selection.stroke = Stroke::new(1., ACCENT);
+    v.selection.stroke = Stroke::new(1_f32, ACCENT);
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(42, 55, 72);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 77, 91);
-    v.widgets.hovered.bg_stroke = Stroke::new(1., ACCENT);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1., Color32::from_rgb(45, 59, 76));
+    v.widgets.hovered.bg_stroke = Stroke::new(1_f32, ACCENT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(45, 59, 76));
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = vec2(8., 9.);
@@ -71,9 +71,9 @@ fn logo(ui: &mut Ui) {
         .map(|i| c + Vec2::angled(std::f32::consts::TAU * (i as f32 / 6. - 0.25)) * 17.)
         .collect();
     let p = ui.painter();
-    p.add(Shape::closed_line(pts.clone(), Stroke::new(2., ACCENT)));
+    p.add(Shape::closed_line(pts.clone(), Stroke::new(2_f32, ACCENT)));
     for i in [1, 3, 5] {
-        p.line_segment([c, pts[i]], Stroke::new(2., ACCENT));
+        p.line_segment([c, pts[i]], Stroke::new(2_f32, ACCENT));
     }
     p.add(Shape::convex_polygon(
         vec![c, pts[1], pts[2], pts[3]],

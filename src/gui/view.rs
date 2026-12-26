@@ -200,7 +200,7 @@ impl View {
             ] {
                 let v = rotation(self.cam) * dir;
                 let end = vec2(v.x, -v.y);
-                painter.line_segment([origin, origin + end * 27.], Stroke::new(1.7, color));
+                painter.line_segment([origin, origin + end * 27.], Stroke::new(1.7_f32, color));
                 painter.text(
                     origin + end * 37.,
                     Align2::CENTER_CENTER,
