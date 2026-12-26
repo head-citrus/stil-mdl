@@ -167,14 +167,16 @@ mass = {mass:?}
     // Different collapse orders can avoid slivers, invalid normals and the
     // vertex limit after UV/normal splits. Always validate the emitted data.
     let mut target = mesh.faces.len().min(50000);
+    let mut small_retries = 0;
     loop {
         let mut visual = reduce_mesh(mesh, target, 0.015);
+        let mut repair_failed = false;
         let mut attempt = || -> Result<Source> {
             ensure!(
                 visual.faces.len() <= 85000,
                 "Слишком сложная сетка для Source."
             );
-            crate::repair::render_faces(&mut visual)?;
+            crate::repair::render_faces(&mut visual).inspect_err(|_| repair_failed = true)?;
             write_smd(&dir.path().join("body.smd"), &visual, id)?;
             mdlc::source_cache::clear();
             let data = pipeline::build(&desc, dir.path(), PipelineOptions { optimize_vtx: true });
@@ -188,6 +190,10 @@ mass = {mass:?}
         };
         match attempt() {
             Err(_) if target > 15500 => target = (target * 4 / 5).max(15500),
+            Err(_) if target > 12 && small_retries < 3 && repair_failed => {
+                small_retries += 1;
+                target = target * 9 / 10;
+            }
             result => return result,
         }
     }

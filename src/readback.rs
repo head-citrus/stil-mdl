@@ -202,6 +202,10 @@ pub fn check(
     );
     let hulls = read_phy(phy)?;
     ensure!(
+        physics::fits_debug_mesh(&hulls),
+        "Готовая PHY превышает лимит отрисовки Source."
+    );
+    ensure!(
         hulls.len() == collision.hulls.len(),
         "Составная коллизия потеряла часть геометрии."
     );

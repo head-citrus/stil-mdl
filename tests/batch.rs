@@ -123,3 +123,40 @@ fn preview_then_export_with_independent_settings_and_source_guard() {
         );
     }
 }
+
+#[test]
+fn menu_contains_only_successful_models_and_preserves_existing_exports() {
+    use stl_mdl::output::{Job, batch_with_menu};
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = ["cavity", "missing", "plate"].map(|name| Job {
+        path: format!("tests/fixtures/{name}.stl").into(),
+        settings: Settings::default(),
+        preview_crc: None,
+        game_material: None,
+    });
+    let export = |category| {
+        batch_with_menu(
+            &jobs,
+            dir.path(),
+            category,
+            &["Корпуса".into(), "Ошибки".into(), "Пластины".into()],
+            |_, _| {},
+            |i, r| assert_eq!(r.is_err(), i == 1),
+        )
+        .unwrap()
+    };
+    let path = export("Детали \"A\"");
+    let script = fs::read_dir(path.join("lua/autorun/client"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let lua = fs::read_to_string(script).unwrap();
+    assert!(lua.contains(r#"Детали \"A\""#));
+    assert!(lua.contains("Корпуса") && lua.contains("Пластины"));
+    assert!(!lua.contains("Ошибки"));
+    assert_eq!(lua.matches(".mdl\"").count(), 2);
+    assert_eq!(path, export("Детали \"A\""));
+    assert_ne!(path, export("Другие"));
+}

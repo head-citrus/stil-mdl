@@ -127,6 +127,8 @@ struct Pack {
     dir: tempfile::TempDir,
     ids: std::collections::BTreeSet<String>,
     names: Vec<String>,
+    menu: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    category: String,
 }
 
 impl Pack {
@@ -141,6 +143,8 @@ impl Pack {
             dir,
             ids: Default::default(),
             names: Vec::new(),
+            menu: Default::default(),
+            category: String::new(),
         })
     }
 
@@ -180,6 +184,34 @@ impl Pack {
                 crc.update(&[0]);
             }
             format!("pack_{}_{:08x}", self.ids.len(), crc.finalize())
+        };
+        let id = if self.menu.is_empty() {
+            id
+        } else {
+            // Insert user strings only after expanding the template. Lua and
+            // JSON share quote/backslash escapes for printable UTF-8.
+            let quote = |name: &str| serde_json::to_string(name).unwrap();
+            let mut rows = Vec::new();
+            for (name, models) in &self.menu {
+                let paths = models
+                    .iter()
+                    .map(|m| quote(m))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rows.push(format!("{{name={},models={{{paths}}}}}", quote(name)));
+            }
+            let groups = format!("{{{}}}", rows.join(","));
+            let category = quote(&self.category);
+            let hash = crc32fast::hash(format!("{category}{groups}").as_bytes());
+            let script = include_str!("spawnmenu.lua")
+                .replace("%ID%", &format!("{hash:08x}"))
+                .replace("%CATEGORY%", &category);
+            let (before, after) = script.split_once("%GROUPS%").unwrap();
+            self.put(
+                &format!("lua/autorun/client/stl_mdl_{hash:08x}.lua"),
+                format!("{before}{groups}{after}").as_bytes(),
+            )?;
+            format!("{id}_{hash:08x}")
         };
         let addon = serde_json::json!({"title":format!("STL - {id}"),"type":"model","tags":["build"],"ignore":[]});
         self.put("addon.json", &serde_json::to_vec_pretty(&addon)?)?;
@@ -234,9 +266,38 @@ pub fn batch_jobs(
     jobs: &[Job],
     parent: &Path,
     progress: impl Fn(usize, crate::Stage),
+    completed: impl FnMut(usize, Result<(Report, Scene)>),
+) -> Result<PathBuf> {
+    batch_with_menu(jobs, parent, "", &[], progress, completed)
+}
+
+fn menu_label(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub fn batch_with_menu(
+    jobs: &[Job],
+    parent: &Path,
+    category: &str,
+    groups: &[String],
+    progress: impl Fn(usize, crate::Stage),
     mut completed: impl FnMut(usize, Result<(Report, Scene)>),
 ) -> Result<PathBuf> {
+    ensure!(
+        groups.is_empty() || groups.len() == jobs.len(),
+        "Проверьте подкатегории моделей."
+    );
     let mut pack = Pack::new(parent)?;
+    pack.category = menu_label(category);
+    if pack.category.is_empty() && groups.iter().any(|g| !menu_label(g).is_empty()) {
+        pack.category = "STL-MDL".into();
+    }
     for (i, job) in jobs.iter().enumerate() {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::convert_checked(
@@ -252,6 +313,13 @@ pub fn batch_jobs(
             Ok(b) => {
                 progress(i, crate::Stage::Save);
                 pack.add(&b)?;
+                if !pack.category.is_empty() {
+                    let group = groups.get(i).map(|g| menu_label(g)).unwrap_or_default();
+                    pack.menu
+                        .entry(group)
+                        .or_default()
+                        .insert(format!("models/stl_mdl/{}.mdl", b.id));
+                }
                 completed(i, Ok((b.report, b.scene)));
             }
             Err(err) => completed(i, Err(err)),

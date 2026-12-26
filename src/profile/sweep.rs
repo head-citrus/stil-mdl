@@ -143,10 +143,13 @@ fn flank(s: &Section, index: usize, root: bool) -> Loop {
     out
 }
 
-fn loft(a: &Section, b: &Section, index: usize, root: bool) -> Result<PhyHull> {
+fn loft(a: &Section, b: &Section, index: usize, root: bool, min_tol: f64) -> Result<PhyHull> {
     // At band ends use measured flank points, including tips and fillets.
     // Retry with progressively coarser chords for near-collinear STL edges.
-    for tol in [0.003, 0.012, 0.025, 0.05, 0.1] {
+    for tol in [0.003, 0.012, 0.025, 0.05, 0.1]
+        .into_iter()
+        .filter(|&t| t >= min_tol)
+    {
         let points: Vec<_> = [a, b]
             .into_iter()
             .flat_map(|s| {
@@ -279,19 +282,45 @@ pub(super) fn build(mesh: &Mesh, layers: &[Layer], shift: V, limit: usize) -> Re
         .sum();
     let budget = limit.saturating_sub(hulls.len()) / total.max(1);
     ensure!(budget >= 2, "Слишком много деталей венца для VPhysics.");
-    for rows in rims {
-        let cuts = bands(&rows, budget);
-        for pair in cuts.windows(2) {
-            let (a, b) = (&rows[pair[0]], &rows[pair[1]]);
-            for tooth in 0..a.gear.teeth {
-                hulls.push(loft(a, b, tooth, false)?);
-                if a.gear.internal {
-                    hulls.push(loft(a, b, tooth, true)?);
+    // Keep the hub intact. First simplify chords, then reduce the
+    // number of axial bands. Each pass samples the original sections.
+    let base = hulls.len();
+    let base_count = count;
+    let mut fitted = false;
+    for (cap, tol) in [
+        (budget, 0.003),
+        (budget, 0.025),
+        (budget, 0.1),
+        (8, 0.05),
+        (6, 0.1),
+        (4, 0.1),
+        (3, 0.1),
+        (2, 0.1),
+    ] {
+        hulls.truncate(base);
+        count = base_count;
+        for rows in &rims {
+            let cuts = bands(rows, budget.min(cap));
+            for pair in cuts.windows(2) {
+                let (a, b) = (&rows[pair[0]], &rows[pair[1]]);
+                for tooth in 0..a.gear.teeth {
+                    hulls.push(loft(a, b, tooth, false, tol)?);
+                    if a.gear.internal {
+                        hulls.push(loft(a, b, tooth, true, tol)?);
+                    }
                 }
+                count += 1;
             }
-            count += 1;
+        }
+        if crate::physics::fits_debug_mesh(&hulls) {
+            fitted = true;
+            break;
         }
     }
+    ensure!(
+        fitted,
+        "Слишком сложная коллизия венца для отрисовки в Source."
+    );
     let got: f64 = hulls.iter().map(volume).sum();
     ensure!(
         (got / mesh.volume() - 1.).abs() < 0.025,

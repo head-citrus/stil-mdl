@@ -10,7 +10,7 @@ use std::{
 };
 use stl_mdl::{
     Material, Preview, Report, Settings, Size, Stage,
-    output::{Job, batch_jobs},
+    output::{Job, batch_with_menu},
     readback::Scene,
 };
 
@@ -111,6 +111,7 @@ struct Entry {
     report: Option<Report>,
     error: Option<String>,
     checked: bool,
+    group: String,
     material: Material,
     game_material: Option<String>,
     length: f64,
@@ -124,6 +125,7 @@ impl Entry {
             report: None,
             error: None,
             checked: false,
+            group: String::new(),
             material: Material::Auto,
             game_material: None,
             length: 48.,
@@ -180,6 +182,8 @@ struct App {
     addon: Option<PathBuf>,
     error: Option<String>,
     search: String,
+    category: String,
+    page: usize,
     errors_only: bool,
     view: view::View,
     details: bool,
@@ -224,6 +228,7 @@ impl App {
         self.error = None;
         self.errors_only = false;
         self.search.clear();
+        self.page = 0;
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         let ctx = ctx.clone();
@@ -270,6 +275,11 @@ impl App {
         for i in &indices {
             self.items[*i].changed();
         }
+        let groups: Vec<_> = indices
+            .iter()
+            .map(|&i| self.items[i].group.clone())
+            .collect();
+        let category = self.category.clone();
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         let ctx = ctx.clone();
@@ -278,9 +288,11 @@ impl App {
                 let _ = tx.send(event);
                 ctx.request_repaint();
             };
-            let result = batch_jobs(
+            let result = batch_with_menu(
                 &jobs,
                 &dir,
+                &category,
+                &groups,
                 |i, s| send(Event::Progress(indices[i], s)),
                 |i, r| send(Event::Item(indices[i], r)),
             );
@@ -410,6 +422,8 @@ impl App {
                                 .clicked()
                         {
                             self.items.clear();
+                            self.page = 0;
+                            self.search.clear();
                             self.select(0);
                             self.addon = None;
                             self.error = None;
@@ -450,42 +464,86 @@ impl App {
                         ui.colored_label(ACCENT, format!("Собрано   {built} / {n}"))
                             .on_hover_text(dir.display().to_string());
                     } else {
-                        label(ui, "Галочки выбирают модели для материала");
+                        label(ui, "Отметьте модели для групповой правки");
                     }
                     if !self.pending.is_empty() {
                         label(ui, "Новые файлы в очереди");
                     }
+                    let previous_filter = self.errors_only;
                     if bad > 0 {
                         ui.toggle_value(&mut self.errors_only, format!("Только ошибки  ·  {bad}"));
                     } else {
                         self.errors_only = false;
                     }
                     if n > 5 || !self.search.is_empty() {
-                        ui.add(
-                            TextEdit::singleline(&mut self.search)
-                                .hint_text("Найти модель…")
-                                .desired_width(f32::INFINITY),
-                        );
+                        if ui
+                            .add(
+                                TextEdit::singleline(&mut self.search)
+                                    .hint_text("Найти модель…")
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            self.page = 0;
+                        }
+                    }
+                    if previous_filter != self.errors_only {
+                        self.page = 0;
                     }
                     ui.separator();
                     let query = self.search.to_lowercase();
+                    let matches = super::pages::Pages::filtered(
+                        self.items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| {
+                                (!self.errors_only || e.error.is_some())
+                                    && (query.is_empty()
+                                        || e.path
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy()
+                                            .to_lowercase()
+                                            .contains(&query))
+                            })
+                            .map(|(i, _)| i),
+                    );
+                    let pages = matches.count();
+                    self.page = self.page.min(pages - 1);
+                    if pages > 1 {
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(self.page > 0, Button::new("◀")).clicked() {
+                                self.page -= 1;
+                            }
+                            let mut number = self.page + 1;
+                            ui.add(DragValue::new(&mut number).range(1..=pages));
+                            self.page = number.clamp(1, pages) - 1;
+                            ui.label(format!("/ {pages}"));
+                            if ui
+                                .add_enabled(self.page + 1 < pages, Button::new("▶"))
+                                .clicked()
+                            {
+                                self.page += 1;
+                            }
+                            label(ui, format!("{} STL", matches.len()));
+                        });
+                    } else if matches.len() == 0 {
+                        label(ui, "Нет совпадений");
+                    }
                     let mut select = None;
                     let mut remove = None;
                     ScrollArea::vertical()
+                        .id_salt(("stl", self.page, self.errors_only, &query))
                         .max_height((ui.available_height() - 170.).max(60.))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            for (i, e) in self.items.iter_mut().enumerate() {
+                            for &i in matches.page(self.page) {
+                                let e = &mut self.items[i];
                                 let name = e.path.file_name().unwrap_or_default().to_string_lossy();
-                                if self.errors_only && e.error.is_none()
-                                    || !name.to_lowercase().contains(&query)
-                                {
-                                    continue;
-                                }
                                 ui.push_id(i, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.checkbox(&mut e.checked, "")
-                                            .on_hover_text("Выбрать для назначения материала");
+                                            .on_hover_text("Выбрать для материала и Spawnmenu");
                                         let color = if e.error.is_some() {
                                             BAD
                                         } else if e.report.is_some() {
@@ -621,7 +679,7 @@ impl App {
             self.scope = Scope::Current;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label("Материал");
+            ui.label("Изменить");
             ui.selectable_value(&mut self.scope, Scope::Current, "Текущая");
             ui.add_enabled_ui(marked > 0, |ui| {
                 ui.selectable_value(
@@ -637,6 +695,7 @@ impl App {
                 Scope::Checked => checked,
                 Scope::All => true,
             };
+            ui.label("Материал");
             let mut values = self
                 .items
                 .iter()
@@ -751,6 +810,85 @@ impl App {
                         dirty = true;
                     }
                 }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Spawnmenu");
+            dirty |= ui
+                .add(
+                    TextEdit::singleline(&mut self.category)
+                        .desired_width(165.)
+                        .hint_text("Общая категория")
+                        .char_limit(80),
+                )
+                .on_hover_text("Для всего аддона")
+                .changed();
+            ui.label("›");
+            let applies = |i: usize, e: &Entry| match self.scope {
+                Scope::Current => i == self.selected,
+                Scope::Checked => e.checked,
+                Scope::All => true,
+            };
+            let mut selected = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| applies(*i, e))
+                .map(|(_, e)| &e.group);
+            let first = selected.next().cloned().unwrap_or_default();
+            let mixed = selected.any(|v| v != &first);
+            let mut group = if mixed { String::new() } else { first };
+            let mut apply = ui
+                .push_id(("group", self.selected), |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut group)
+                            .desired_width(180.)
+                            .char_limit(80)
+                            .hint_text(if mixed {
+                                "Разные подкатегории"
+                            } else {
+                                "Подкатегория"
+                            }),
+                    )
+                    .changed()
+                })
+                .inner;
+            ui.menu_button("Выбрать", |ui| {
+                let names: std::collections::BTreeSet<_> = self
+                    .items
+                    .iter()
+                    .map(|e| e.group.trim())
+                    .filter(|g| !g.is_empty())
+                    .collect();
+                ScrollArea::vertical().max_height(220.).show(ui, |ui| {
+                    for name in std::iter::once("").chain(names) {
+                        if ui
+                            .button(if name.is_empty() {
+                                "Без подкатегории"
+                            } else {
+                                name
+                            })
+                            .clicked()
+                        {
+                            group = name.to_owned();
+                            apply = true;
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if apply {
+                for (i, e) in self.items.iter_mut().enumerate() {
+                    if applies(i, e) {
+                        e.group.clone_from(&group);
+                    }
+                }
+                dirty = true;
+            }
+            if self.category.trim().is_empty()
+                && self.items.iter().any(|e| !e.group.trim().is_empty())
+            {
+                label(ui, "Категория по умолчанию — STL-MDL");
             }
         });
         if dirty {

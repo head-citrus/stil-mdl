@@ -119,6 +119,16 @@ pub fn render_faces(mesh: &mut Mesh) -> Result<()> {
         let [a, b, c] = f.map(|i| points[i as usize].as_vec3());
         (b - a).cross(c - a).length_squared() == 0.
     };
+    // Distinct CAD vertices may round to the same Source position.
+    // Remove only triangles with a zero-length edge at export precision.
+    mesh.faces.retain(|&f| {
+        let [a, b, c] = f.map(|i| mesh.points[i as usize]);
+        a != b && b != c && c != a
+    });
+    ensure!(
+        !mesh.faces.is_empty(),
+        "Сетка исчезла при округлении координат."
+    );
     let collapsed: Vec<_> = mesh
         .faces
         .iter()
@@ -134,47 +144,87 @@ pub fn render_faces(mesh: &mut Mesh) -> Result<()> {
             adjacent.insert(e, i);
         }
     }
-    for i in collapsed {
-        let f = mesh.faces[i];
-        if !flat(&mesh.points, f) {
-            continue;
-        }
-        let length =
-            |(a, b): (u32, u32)| mesh.points[a as usize].distance_squared(mesh.points[b as usize]);
-        let (a, b) = edges(&f)
-            .max_by(|&u, &v| length(u).total_cmp(&length(v)))
-            .unwrap();
-        let c = f
-            .into_iter()
-            .find(|&v| v != a && v != b)
-            .context("Совпали вершины треугольника.")?;
-        let &j = adjacent
-            .get(&(b, a))
-            .context("Вырожденное граничное ребро.")?;
-        let g = mesh.faces[j];
-        let d = g
-            .into_iter()
-            .find(|&v| v != a && v != b)
-            .context("Повреждено соседнее ребро.")?;
-        let normal = mesh.normal(g);
-        let replacement = [[a, d, c], [d, b, c]];
-        ensure!(
-            !adjacent.contains_key(&(c, d))
-                && !adjacent.contains_key(&(d, c))
-                && replacement
+    // A flat neighbour may itself need a diagonal flip first.
+    let mut pending = collapsed;
+    let mut budget = mesh.faces.len().saturating_mul(8);
+    while !pending.is_empty() {
+        budget = budget
+            .checked_sub(pending.len())
+            .context("Слишком длинная цепочка узких граней.")?;
+        let count = pending.len();
+        let mut retry = Vec::new();
+        for i in pending {
+            let f = mesh.faces[i];
+            if !flat(&mesh.points, f) {
+                continue;
+            }
+            let length = |(a, b): (u32, u32)| {
+                mesh.points[a as usize].distance_squared(mesh.points[b as usize])
+            };
+            let (a, b) = edges(&f)
+                .max_by(|&u, &v| length(u).total_cmp(&length(v)))
+                .unwrap();
+            let c = f
+                .into_iter()
+                .find(|&v| v != a && v != b)
+                .context("Совпали вершины треугольника.")?;
+            let &j = adjacent
+                .get(&(b, a))
+                .context("Вырожденное граничное ребро.")?;
+            let g = mesh.faces[j];
+            let d = g
+                .into_iter()
+                .find(|&v| v != a && v != b)
+                .context("Повреждено соседнее ребро.")?;
+            let normal = mesh.normal(g);
+            let replacement = [[a, d, c], [d, b, c]];
+            if adjacent.contains_key(&(c, d))
+                || adjacent.contains_key(&(d, c))
+                || !replacement
                     .iter()
-                    .all(|&t| !flat(&mesh.points, t) && mesh.normal(t).dot(normal) > 0.999),
-            "Нужно повторить упрощение узкой грани."
-        );
-        for e in edges(&f).chain(edges(&g)) {
-            adjacent.remove(&e);
-        }
-        for (k, t) in [i, j].into_iter().zip(replacement) {
-            mesh.faces[k] = t;
-            for e in edges(&t) {
-                adjacent.insert(e, k);
+                    .all(|&t| !flat(&mesh.points, t) && mesh.normal(t).dot(normal) > 0.999)
+            {
+                retry.push(i);
+                continue;
+            }
+            for e in edges(&f).chain(edges(&g)) {
+                adjacent.remove(&e);
+            }
+            for (k, t) in [i, j].into_iter().zip(replacement) {
+                mesh.faces[k] = t;
+                for e in edges(&t) {
+                    adjacent.insert(e, k);
+                }
             }
         }
+        ensure!(
+            retry.len() < count,
+            "Не удалось восстановить узкие грани после округления."
+        );
+        pending = retry;
     }
     Ok(())
+}
+
+#[test]
+fn repairs_dependent_slivers_and_rounded_edges() {
+    use glam::DVec3 as V;
+    // The short flat triangle needs the adjoining longer one repaired first.
+    let mut mesh = Mesh {
+        points: vec![
+            V::ZERO,
+            V::X,
+            2. * V::X,
+            3. * V::X,
+            V::Y,
+            V::X * (1. + 1e-10),
+        ],
+        faces: vec![[2, 0, 1], [0, 2, 3], [0, 3, 4], [1, 5, 4]],
+    };
+    render_faces(&mut mesh).unwrap();
+    assert_eq!(mesh.faces.len(), 3);
+    for f in mesh.faces {
+        let [a, b, c] = f.map(|i| mesh.points[i as usize]);
+        assert_eq!((b - a).cross(c - a), V::Z);
+    }
 }

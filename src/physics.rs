@@ -12,6 +12,14 @@ use serde::Serialize;
 type Hull = PhyHull;
 /// Application performance budget, not an engine format limit.
 pub const MAX_HULLS: usize = 3072;
+// IVP debug meshes expand each triangle to three unindexed vertices in
+// one dynamic Source draw, including all leaves of a compound solid.
+pub const MAX_DEBUG_TRIANGLES: usize = 32768 / 3;
+
+pub(crate) fn fits_debug_mesh(hulls: &[Hull]) -> bool {
+    hulls.iter().map(|h| h.faces.len()).sum::<usize>() <= MAX_DEBUG_TRIANGLES
+}
+
 const SWEEP_BUDGET: usize = 768;
 const STANDARD_BUDGET: usize = 384;
 
@@ -177,6 +185,10 @@ pub(crate) fn prepare(hulls: &mut [Hull], probes: &[Probe], scale: f64) -> Resul
         }
         decoded.push(actual);
     }
+    ensure!(
+        fits_debug_mesh(&decoded),
+        "Коллизия превышает лимит отрисовки Source (32 768 вершин)."
+    );
     let query = Query::new(&decoded);
     ensure!(
         probes
@@ -232,11 +244,20 @@ pub(crate) fn select(
             });
         }
     }
-    for depth in [7, 8, 6, 9] {
-        let fit = crate::surface::fit(mesh, closed, &tests, depth).and_then(|mut hulls| {
-            prepare(&mut hulls, &tests, scale)?;
-            Ok(hulls)
-        });
+    for (depth, guided) in [
+        (7, false),
+        (6, true),
+        (8, false),
+        (6, false),
+        (9, false),
+        (5, true),
+    ] {
+        let fit = crate::surface::fit(mesh, closed, &tests, depth, scale, guided).and_then(
+            |mut hulls| {
+                prepare(&mut hulls, &tests, scale)?;
+                Ok(hulls)
+            },
+        );
         match fit {
             Ok(hulls) => {
                 return Ok(Collision {
@@ -523,4 +544,15 @@ pub fn build(input: &mut Input) -> Result<Collision> {
         layers: 0,
         tolerance: 0.,
     })
+}
+
+#[test]
+fn dynamic_buffer_counts_all_expanded_leaf_triangles() {
+    let leaf = |n| Hull {
+        vertices: vec![],
+        faces: vec![[0, 1, 2]; n],
+    };
+    assert!(fits_debug_mesh(&[leaf(5000), leaf(5922)]));
+    assert!(!fits_debug_mesh(&[leaf(5000), leaf(5923)]));
+    assert!(!fits_debug_mesh(&[leaf(47820)]));
 }

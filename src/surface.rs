@@ -54,13 +54,21 @@ struct Cell {
     lo: V,
     hi: V,
     faces: Vec<Face>,
+    air: Vec<V>,
     depth: usize,
 }
 
 impl Cell {
-    fn split(self, mesh: &Mesh) -> [Self; 2] {
+    fn split(self, mesh: &Mesh, channel: Option<V>) -> [Self; 2] {
         let k = (self.hi - self.lo).max_position();
-        let mid = (self.lo[k] + self.hi[k]) * 0.5;
+        // On a guided retry put the cut through the obstructed sample.
+        // Leave at least a quarter of the cell on each side so refinement
+        // still progresses for samples already touching a previous cut.
+        let width = self.hi[k] - self.lo[k];
+        let mid = channel
+            .map(|p| p[k])
+            .filter(|&x| x > self.lo[k] + width * 0.25 && x < self.hi[k] - width * 0.25)
+            .unwrap_or((self.lo[k] + self.hi[k]) * 0.5);
         let mut left = Vec::new();
         let mut right = Vec::new();
         for f in self.faces {
@@ -70,6 +78,16 @@ impl Cell {
             }
             if p.iter().any(|a| a[k] >= mid) {
                 right.push(f);
+            }
+        }
+        let mut low = Vec::new();
+        let mut high = Vec::new();
+        for p in self.air {
+            if p[k] <= mid {
+                low.push(p);
+            }
+            if p[k] >= mid {
+                high.push(p);
             }
         }
         let mut a = self.lo;
@@ -82,12 +100,14 @@ impl Cell {
                 lo: self.lo,
                 hi: b,
                 faces: left,
+                air: low,
                 depth,
             },
             Self {
                 lo: a,
                 hi: self.hi,
                 faces: right,
+                air: high,
                 depth,
             },
         ]
@@ -146,10 +166,11 @@ impl Cell {
         points
     }
 
-    fn blocks(&self, air: &[V], h: &PhyHull) -> bool {
-        air.iter().any(|&p| {
-            p.cmpge(self.lo).all() && p.cmple(self.hi).all() && physics::contains(h, p, 0.0001)
-        })
+    fn blocked_sample(&self, h: &PhyHull, pad: f64) -> Option<V> {
+        self.air
+            .iter()
+            .copied()
+            .find(|&p| physics::contains(h, p, pad))
     }
 }
 
@@ -163,7 +184,14 @@ fn hull(points: &[Vec3]) -> Option<PhyHull> {
     None
 }
 
-pub fn fit(mesh: &Mesh, closed: bool, probes: &[Probe], depth: usize) -> Result<Vec<PhyHull>> {
+pub fn fit(
+    mesh: &Mesh,
+    closed: bool,
+    probes: &[Probe],
+    depth: usize,
+    scale: f64,
+    guided: bool,
+) -> Result<Vec<PhyHull>> {
     let (lo, hi) = bounds(mesh.points.iter().copied());
     let surface = Surface {
         mesh,
@@ -175,13 +203,14 @@ pub fn fit(mesh: &Mesh, closed: bool, probes: &[Probe], depth: usize) -> Result<
     };
     let air: Vec<_> = probes
         .iter()
-        .filter(|p| !p.solid)
+        .filter(|p| !p.solid && p.point.cmpge(lo).all() && p.point.cmple(hi).all())
         .map(|p| p.point)
         .collect();
     let mut todo = vec![Cell {
         lo,
         hi,
         faces: mesh.faces.clone(),
+        air,
         depth: 0,
     }];
     let mut parts = Vec::new();
@@ -194,7 +223,7 @@ pub fn fit(mesh: &Mesh, closed: bool, probes: &[Probe], depth: usize) -> Result<
         work -= cell.faces.len() + 1;
         let refine = cell.depth < depth && !cell.faces.is_empty();
         if refine {
-            todo.extend(cell.split(mesh));
+            todo.extend(cell.split(mesh, None));
             continue;
         }
         let mut pts = cell.points(&surface);
@@ -214,14 +243,16 @@ pub fn fit(mesh: &Mesh, closed: bool, probes: &[Probe], depth: usize) -> Result<
             candidate = hull(&pts);
         }
         let Some(h) = candidate else { continue };
-        if cell.blocks(&air, &h) {
+        if let Some(sample) = cell.blocked_sample(&h, (0.00005 / scale).max(0.0001)) {
             // Refine only where independent STL probes detect a bridge.
             ensure!(
-                cell.depth < 30 && parts.len() + todo.len() < MAX_HULLS,
+                cell.depth < 36 && parts.len() < MAX_HULLS,
                 "Не удалось сохранить узкий канал при разбиении поверхности."
             );
-            todo.extend(cell.split(mesh));
+            todo.extend(cell.split(mesh, guided.then_some(sample)));
         } else {
+            // Queued cells can be empty. Only emitted solids consume the PHY budget.
+            ensure!(parts.len() < MAX_HULLS, "Превышен лимит частей PHY.");
             parts.push(h);
         }
     }
@@ -237,4 +268,21 @@ pub fn fit(mesh: &Mesh, closed: bool, probes: &[Probe], depth: usize) -> Result<
         );
     }
     Ok(parts)
+}
+
+#[test]
+fn guided_cut_keeps_channel_samples_on_both_sides() {
+    let point = V::new(0.65, 0.2, 0.3);
+    let cell = Cell {
+        lo: V::ZERO,
+        hi: V::new(1., 0.8, 0.7),
+        depth: 0,
+        faces: vec![],
+        air: vec![point, V::ZERO, V::splat(0.7)],
+    };
+    let [low, high] = cell.split(&Mesh::default(), Some(point));
+    assert_eq!(low.hi.x, point.x);
+    assert_eq!(high.lo.x, point.x);
+    assert_eq!(low.air, vec![point, V::ZERO]);
+    assert_eq!(high.air, vec![point, V::splat(0.7)]);
 }

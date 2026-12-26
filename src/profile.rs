@@ -336,7 +336,9 @@ impl Profile {
             }
             // Start at STL precision. Only relax the chord tolerance
             // when the finer partition does not fit in the PHY budget.
-            if hulls.iter().all(|h| crate::physics::verify_hull(h).is_ok()) {
+            if crate::physics::fits_debug_mesh(&hulls)
+                && hulls.iter().all(|h| crate::physics::verify_hull(h).is_ok())
+            {
                 best = Some((tol, hulls));
                 break;
             }
